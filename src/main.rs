@@ -1,8 +1,10 @@
+mod glyphs;
+
+use glyphs::Glyphs;
 use macroquad::miniquad::{EventHandler, KeyMods, MouseButton};
 use macroquad::prelude::*;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
-use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -392,61 +394,6 @@ fn draw_rounded_quad(c: [Vec2; 4], color: Color) {
     }
 }
 
-/// A font file that's only parsed for drawing the first time it's needed.
-/// Iosevka's files are 11-14MB and parsing one takes ~150-300ms, so loading them all
-/// up front made the window take seconds to appear.
-struct LazyFont {
-    bytes: Vec<u8>,
-    font: Option<Font>,
-}
-
-impl LazyFont {
-    fn read(path: &str) -> Option<Self> {
-        Some(LazyFont { bytes: std::fs::read(path).ok()?, font: None })
-    }
-
-    /// Does the font have this character? Only reads the character table (fast).
-    fn has(&self, c: char) -> bool {
-        ttf_parser::Face::parse(&self.bytes, 0).is_ok_and(|face| face.glyph_index(c).is_some())
-    }
-
-    fn get(&mut self) -> &Font {
-        self.font.get_or_insert_with(|| load_ttf_font_from_bytes(&self.bytes).unwrap())
-    }
-}
-
-/// The main font in its 4 styles, plus fallbacks for characters it's missing (like icons).
-struct Fonts {
-    styles: [LazyFont; 4], // regular, bold, italic, bold italic
-    fallbacks: Vec<LazyFont>,
-    fallback_for: HashMap<char, Option<usize>>, // which fallback has each character
-}
-
-impl Fonts {
-    fn load() -> Self {
-        let styles = [FONT_PATH, BOLD_FONT_PATH, ITALIC_FONT_PATH, BOLD_ITALIC_FONT_PATH]
-            .map(|path| LazyFont::read(path).unwrap_or_else(|| panic!("can't read font {path}")));
-        let fallbacks = FALLBACK_FONT_PATHS.iter().filter_map(|path| LazyFont::read(path)).collect();
-        Fonts { styles, fallbacks, fallback_for: HashMap::new() }
-    }
-
-    fn regular(&mut self) -> &Font {
-        self.styles[0].get()
-    }
-
-    /// The font to draw `c` with.
-    fn get(&mut self, c: char, bold: bool, italic: bool) -> &Font {
-        let Fonts { styles, fallbacks, fallback_for } = self;
-        let fallback = *fallback_for
-            .entry(c)
-            .or_insert_with(|| if styles[0].has(c) { None } else { fallbacks.iter().position(|f| f.has(c)) });
-        match fallback {
-            Some(i) => fallbacks[i].get(),
-            None => styles[bold as usize + 2 * italic as usize].get(),
-        }
-    }
-}
-
 /// Block elements (▀▄█▌▛...) and box drawing (─│┌╭...) are drawn as shapes that fill the
 /// whole cell, line spacing included, so they join up without gaps (like foot does).
 /// Returns false for any other character.
@@ -570,11 +517,10 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn new(font: &Font, font_size: f32) -> Self {
-        let cell_width = measure_text("M", Some(font), font_size as u16, 1.0).width;
-        // A full block glyph spans the font's whole ascent + descent: that's our text box
-        let block = measure_text("█", Some(font), font_size as u16, 1.0);
-        let (text_height, ascent) = (block.height.round(), block.offset_y.round());
+    fn new(glyphs: &mut Glyphs, font_size: f32) -> Self {
+        // Whole pixels from the hinted font, so every cell starts on a pixel boundary
+        let (cell_width, ascent, descent) = glyphs.set_size(font_size);
+        let text_height = ascent + descent;
         let line_height = text_height + LINE_SPACING;
         Metrics { font_size, cell_width, text_height, ascent, line_height }
     }
@@ -609,8 +555,8 @@ fn window_conf() -> Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    let mut fonts = Fonts::load();
-    let mut m = Metrics::new(fonts.regular(), FONT_SIZE);
+    let mut glyphs = Glyphs::new([FONT_PATH, BOLD_FONT_PATH, ITALIC_FONT_PATH, BOLD_ITALIC_FONT_PATH], FALLBACK_FONT_PATHS);
+    let mut m = Metrics::new(&mut glyphs, FONT_SIZE);
     let (mut rows, mut cols) = m.grid_size();
 
     // Spawn the user's shell inside a pseudo-terminal
@@ -730,7 +676,7 @@ async fn main() {
 
             // Font size changed -> new cell sizes (the resize below then reflows the grid)
             if input.font_size != m.font_size {
-                m = Metrics::new(fonts.regular(), input.font_size);
+                m = Metrics::new(&mut glyphs, input.font_size);
                 trail = Trail::default();
             }
 
@@ -835,15 +781,8 @@ async fn main() {
                     if draw_cell_graphic(ch, Rect::new(x, y, next_x - x, line_height), line, fg) {
                         continue;
                     }
-                    let font = fonts.get(ch, cell.bold(), cell.italic());
-                    let params = TextParams {
-                        font: Some(font),
-                        font_size: font_size as u16,
-                        color: fg,
-                        ..Default::default()
-                    };
                     let baseline = text_top + ascent;
-                    draw_text_ex(cell.contents(), x, baseline, params);
+                    glyphs.draw(ch, cell.bold(), cell.italic(), x, baseline, fg);
                     if cell.underline() {
                         draw_line(x, baseline + 2.0, x + cell_width, baseline + 2.0, 1.0, fg);
                     }
