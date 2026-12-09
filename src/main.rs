@@ -24,6 +24,13 @@ const TRAIL_FAST: f32 = 0.03;
 const TRAIL_SLOW: f32 = 0.12;
 const TRAIL_THRESHOLD: f32 = 2.0;
 const CURSOR_RADIUS: f32 = 4.0; // corner rounding of the cursor and its trail, in pixels
+// Cursor glow: how far the halo reaches (pixels), how strong it is at rest, and the
+// gentle pulse it gives once the cursor has been still for GLOW_DELAY seconds
+const GLOW_SPREAD: f32 = 10.0;
+const GLOW_STRENGTH: f32 = 0.12;
+const GLOW_PULSE: f32 = 0.25;
+const GLOW_DELAY: f32 = 0.3;
+const GLOW_PULSE_TIME: f32 = 0.8;
 const SYNC_TIMEOUT: Duration = Duration::from_millis(100);
 // Wait until the size stops changing for this long before resizing the grid/shell
 // (holding Ctrl+= or dragging the window would otherwise make tmux redraw constantly)
@@ -364,7 +371,36 @@ impl Trail {
     }
 
     fn draw(&self, color: Color) {
-        draw_rounded_quad(self.corners, color);
+        draw_rounded_quad(self.corners, CURSOR_RADIUS, color);
+    }
+}
+
+/// A soft halo around the cursor, made of stacked rounded rects that grow and fade.
+/// When the cursor comes to rest it brightens once and settles back.
+#[derive(Default)]
+struct Glow {
+    rect: Rect,
+    still_since: f64,
+}
+
+impl Glow {
+    fn draw(&mut self, rect: Rect) {
+        const LAYERS: usize = 8;
+        let now = get_time();
+        if rect != self.rect {
+            (self.rect, self.still_since) = (rect, now);
+        }
+        // 0 -> 1 -> 0 over GLOW_PULSE_TIME, starting once the cursor has been still a moment
+        // (so typing, which moves it constantly, doesn't make it flicker)
+        let t = (((now - self.still_since) as f32 - GLOW_DELAY) / GLOW_PULSE_TIME).clamp(0.0, 1.0);
+        let strength = GLOW_STRENGTH + GLOW_PULSE * (t * std::f32::consts::PI).sin();
+        // Layers overlap, so the halo is brightest near the cursor and fades outwards
+        let color = Color { a: strength / LAYERS as f32, ..FG };
+        for i in 1..=LAYERS {
+            let grow = GLOW_SPREAD * i as f32 / LAYERS as f32;
+            let r = Rect::new(rect.x - grow, rect.y - grow, rect.w + 2.0 * grow, rect.h + 2.0 * grow);
+            draw_rounded_quad(corners(r), CURSOR_RADIUS + grow, color);
+        }
     }
 }
 
@@ -374,14 +410,14 @@ fn corners(r: Rect) -> [Vec2; 4] {
 }
 
 /// Draws a quad with each corner replaced by a curve, as a triangle fan from the center.
-fn draw_rounded_quad(c: [Vec2; 4], color: Color) {
+fn draw_rounded_quad(c: [Vec2; 4], radius: f32, color: Color) {
     const STEPS: usize = 6; // points per rounded corner
     let mut outline = Vec::with_capacity(4 * (STEPS + 1));
     for i in 0..4 {
         let (prev, corner, next) = (c[(i + 3) % 4], c[i], c[(i + 1) % 4]);
         // Where the curve starts/ends on the two edges (at most half of each edge)
-        let start = corner + (prev - corner).normalize_or_zero() * CURSOR_RADIUS.min(corner.distance(prev) / 2.0);
-        let end = corner + (next - corner).normalize_or_zero() * CURSOR_RADIUS.min(corner.distance(next) / 2.0);
+        let start = corner + (prev - corner).normalize_or_zero() * radius.min(corner.distance(prev) / 2.0);
+        let end = corner + (next - corner).normalize_or_zero() * radius.min(corner.distance(next) / 2.0);
         // Quadratic bezier from start to end, pulled toward the sharp corner
         for s in 0..=STEPS {
             let t = s as f32 / STEPS as f32;
@@ -732,6 +768,7 @@ async fn main() {
         last_cell: (0, 0),
     };
     let mut trail = Trail::default();
+    let mut glow = Glow::default();
     let mut pending_resize: Option<((u16, u16), Instant)> = None;
     // What we draw: a copy of the visible cells, taken each frame
     let mut cells: Vec<Option<vt100::Cell>> = vec![];
@@ -848,8 +885,9 @@ async fn main() {
         for pass in 0..2u8 {
             if let (1, Some(rect)) = (pass, cursor_rect) {
                 // On top of backgrounds, under the text
+                glow.draw(rect);
                 trail.draw(FG);
-                draw_rounded_quad(corners(rect), FG);
+                draw_rounded_quad(corners(rect), CURSOR_RADIUS, FG);
             }
             for row in 0..rows {
                 let row_cells = &cells[row as usize * cols as usize..(row as usize + 1) * cols as usize];
