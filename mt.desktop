@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=mt
+GenericName=Terminal
+Comment=A small, smooth terminal emulator
+Exec=mt
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;
