@@ -1,4 +1,5 @@
 mod glyphs;
+mod links;
 
 use glyphs::Glyphs;
 use macroquad::miniquad::{EventHandler, KeyMods, MouseButton};
@@ -87,6 +88,7 @@ struct Input {
     font_size: f32, // Ctrl+= / Ctrl+- / Ctrl+0 change this
     scroll: i32,    // lines to scroll our own history (+ = up)
     paste: bool,    // Ctrl+Shift+V was pressed
+    open_at: Option<(u16, u16)>, // Ctrl+click: open the link in this cell
 
     // Set every frame from the terminal state
     app_cursor: bool, // apps like zsh/vim ask for "ESC O A" instead of "ESC [ A" arrows
@@ -141,6 +143,11 @@ impl EventHandler for Input {
     fn draw(&mut self) {}
 
     fn mouse_button_down_event(&mut self, button: MouseButton, x: f32, y: f32) {
+        // Ctrl+click opens links instead of going to the program
+        if button == MouseButton::Left && ctrl_down() {
+            self.open_at = Some(self.cell_at(x, y));
+            return;
+        }
         let code = match button {
             MouseButton::Left => 0,
             MouseButton::Middle => 1,
@@ -336,6 +343,18 @@ impl vt100::Callbacks for Replies {
         let reply = format!("\x1b]{n};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
         self.bytes.extend(reply.as_bytes());
     }
+}
+
+fn ctrl_down() -> bool {
+    is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl)
+}
+
+/// A row's characters, one per cell (' ' for empty ones), for finding links.
+fn row_text(cells: &[Option<vt100::Cell>], row: u16, cols: u16) -> Vec<char> {
+    cells[row as usize * cols as usize..(row as usize + 1) * cols as usize]
+        .iter()
+        .map(|cell| cell.as_ref().and_then(|c| c.contents().chars().next()).unwrap_or(' '))
+        .collect()
 }
 
 /// Kitty-style cursor trail: a quad whose 4 corners chase the cursor's corners.
@@ -757,6 +776,7 @@ async fn main() {
         font_size: FONT_SIZE,
         scroll: 0,
         paste: false,
+        open_at: None,
         app_cursor: false,
         alt_screen: false,
         mouse_mode: Default::default(),
@@ -769,6 +789,7 @@ async fn main() {
     };
     let mut trail = Trail::default();
     let mut glow = Glow::default();
+    let mut pointer = false; // showing the hand pointer (over a link)
     let mut pending_resize: Option<((u16, u16), Instant)> = None;
     // What we draw: a copy of the visible cells, taken each frame
     let mut cells: Vec<Option<vt100::Cell>> = vec![];
@@ -859,6 +880,26 @@ async fn main() {
             }
         }
 
+        // Ctrl+click: open the URL/path under the mouse
+        if let Some((row, col)) = input.open_at.take() {
+            if let Some(link) = links::find(&row_text(&cells, row, cols), col as usize) {
+                links::open(&link.target, pty.master.process_group_leader());
+            }
+        }
+        // While Ctrl is held, underline the link under the mouse and show a hand pointer
+        let hovered = ctrl_down()
+            .then(|| {
+                let (mx, my) = mouse_position();
+                let (row, col) = input.cell_at(mx, my);
+                links::find(&row_text(&cells, row, cols), col as usize).map(|link| (row, link))
+            })
+            .flatten();
+        if hovered.is_some() != pointer {
+            pointer = hovered.is_some();
+            use macroquad::miniquad::{CursorIcon, window::set_mouse_cursor};
+            set_mouse_cursor(if pointer { CursorIcon::Pointer } else { CursorIcon::Default });
+        }
+
         // Draw backgrounds first, then text on top (so glyphs aren't clipped by the next cell)
         clear_background(BG);
         let Metrics { font_size, cell_width, text_height, line_height, .. } = m;
@@ -894,6 +935,10 @@ async fn main() {
                 let inverted = cursor.filter(|&(r, _)| block_cursor && r == row).map(|(_, c)| c);
                 draw_row(&mut glyphs, &layout, row, row_cells, layout.y(row), pass, inverted);
             }
+        }
+        if let Some((row, link)) = &hovered {
+            let y = layout.y(*row) + (LINE_SPACING / 2.0).round() + m.ascent + 2.0;
+            draw_line(layout.x(link.start as u16), y, layout.x(link.end as u16), y, 1.0, FG);
         }
 
         next_frame().await
