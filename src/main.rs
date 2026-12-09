@@ -392,36 +392,58 @@ fn draw_rounded_quad(c: [Vec2; 4], color: Color) {
     }
 }
 
-/// Picks a fallback font for characters the main font is missing (like ⏵).
-struct Fallbacks {
-    main: fontdue::Font, // only used to ask "do you have this character?"
-    fonts: Vec<(Font, fontdue::Font)>,
-    cache: HashMap<char, Option<usize>>,
+/// A font file that's only parsed for drawing the first time it's needed.
+/// Iosevka's files are 11-14MB and parsing one takes ~150-300ms, so loading them all
+/// up front made the window take seconds to appear.
+struct LazyFont {
+    bytes: Vec<u8>,
+    font: Option<Font>,
 }
 
-impl Fallbacks {
-    fn load() -> Self {
-        let parse = |bytes: &[u8]| fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok();
-        let main = parse(&std::fs::read(FONT_PATH).unwrap()).unwrap();
-        let fonts = FALLBACK_FONT_PATHS
-            .iter()
-            .filter_map(|path| {
-                let bytes = std::fs::read(path).ok()?;
-                Some((load_ttf_font_from_bytes(&bytes).ok()?, parse(&bytes)?))
-            })
-            .collect();
-        Fallbacks { main, fonts, cache: HashMap::new() }
+impl LazyFont {
+    fn read(path: &str) -> Option<Self> {
+        Some(LazyFont { bytes: std::fs::read(path).ok()?, font: None })
     }
 
-    /// The font to draw `c` with, if the main font doesn't have it.
-    fn get(&mut self, c: char) -> Option<&Font> {
-        let index = *self.cache.entry(c).or_insert_with(|| {
-            if self.main.lookup_glyph_index(c) != 0 {
-                return None;
-            }
-            self.fonts.iter().position(|(_, font)| font.lookup_glyph_index(c) != 0)
-        });
-        index.map(|i| &self.fonts[i].0)
+    /// Does the font have this character? Only reads the character table (fast).
+    fn has(&self, c: char) -> bool {
+        ttf_parser::Face::parse(&self.bytes, 0).is_ok_and(|face| face.glyph_index(c).is_some())
+    }
+
+    fn get(&mut self) -> &Font {
+        self.font.get_or_insert_with(|| load_ttf_font_from_bytes(&self.bytes).unwrap())
+    }
+}
+
+/// The main font in its 4 styles, plus fallbacks for characters it's missing (like icons).
+struct Fonts {
+    styles: [LazyFont; 4], // regular, bold, italic, bold italic
+    fallbacks: Vec<LazyFont>,
+    fallback_for: HashMap<char, Option<usize>>, // which fallback has each character
+}
+
+impl Fonts {
+    fn load() -> Self {
+        let styles = [FONT_PATH, BOLD_FONT_PATH, ITALIC_FONT_PATH, BOLD_ITALIC_FONT_PATH]
+            .map(|path| LazyFont::read(path).unwrap_or_else(|| panic!("can't read font {path}")));
+        let fallbacks = FALLBACK_FONT_PATHS.iter().filter_map(|path| LazyFont::read(path)).collect();
+        Fonts { styles, fallbacks, fallback_for: HashMap::new() }
+    }
+
+    fn regular(&mut self) -> &Font {
+        self.styles[0].get()
+    }
+
+    /// The font to draw `c` with.
+    fn get(&mut self, c: char, bold: bool, italic: bool) -> &Font {
+        let Fonts { styles, fallbacks, fallback_for } = self;
+        let fallback = *fallback_for
+            .entry(c)
+            .or_insert_with(|| if styles[0].has(c) { None } else { fallbacks.iter().position(|f| f.has(c)) });
+        match fallback {
+            Some(i) => fallbacks[i].get(),
+            None => styles[bold as usize + 2 * italic as usize].get(),
+        }
     }
 }
 
@@ -587,12 +609,8 @@ fn window_conf() -> Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    let font = load_ttf_font(FONT_PATH).await.unwrap();
-    let bold_font = load_ttf_font(BOLD_FONT_PATH).await.unwrap();
-    let italic_font = load_ttf_font(ITALIC_FONT_PATH).await.unwrap();
-    let bold_italic_font = load_ttf_font(BOLD_ITALIC_FONT_PATH).await.unwrap();
-    let mut fallbacks = Fallbacks::load();
-    let mut m = Metrics::new(&font, FONT_SIZE);
+    let mut fonts = Fonts::load();
+    let mut m = Metrics::new(fonts.regular(), FONT_SIZE);
     let (mut rows, mut cols) = m.grid_size();
 
     // Spawn the user's shell inside a pseudo-terminal
@@ -712,7 +730,7 @@ async fn main() {
 
             // Font size changed -> new cell sizes (the resize below then reflows the grid)
             if input.font_size != m.font_size {
-                m = Metrics::new(&font, input.font_size);
+                m = Metrics::new(fonts.regular(), input.font_size);
                 trail = Trail::default();
             }
 
@@ -817,13 +835,7 @@ async fn main() {
                     if draw_cell_graphic(ch, Rect::new(x, y, next_x - x, line_height), line, fg) {
                         continue;
                     }
-                    let font = match (fallbacks.get(ch), cell.bold(), cell.italic()) {
-                        (Some(fallback), _, _) => fallback,
-                        (None, false, false) => &font,
-                        (None, true, false) => &bold_font,
-                        (None, false, true) => &italic_font,
-                        (None, true, true) => &bold_italic_font,
-                    };
+                    let font = fonts.get(ch, cell.bold(), cell.italic());
                     let params = TextParams {
                         font: Some(font),
                         font_size: font_size as u16,

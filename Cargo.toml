@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-fontdue = "0.9.5"
 macroquad = "0.4.16"
 portable-pty = "0.9.0"
+ttf-parser = "0.25.1"
 vt100 = "0.18.1"
 
 # Optimize even in `cargo run` (debug) builds, terminals do a lot of per-frame work
