@@ -1,24 +1,44 @@
-use macroquad::miniquad::{EventHandler, KeyMods};
+use macroquad::miniquad::{EventHandler, KeyMods, MouseButton};
 use macroquad::prelude::*;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
+use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const FONT_SIZE: f32 = 20.0;
+const FONT_SIZE: f32 = 20.0; // default; Ctrl+= / Ctrl+- / Ctrl+0 change it at runtime
+const MIN_FONT_SIZE: f32 = 8.0;
+const MAX_FONT_SIZE: f32 = 72.0;
+const SCROLLBACK: usize = 10_000; // lines of history kept
+const SCROLL_LINES: i32 = 3; // lines per mouse wheel notch
 const LINE_SPACING: f32 = 6.0; // extra space between rows (the cursor doesn't grow with it)
-const PAD: f32 = 20.0;
+const PAD: f32 = 0.0; // minimum space around the grid (leftover space is split evenly)
+const FONT_STEP: f32 = 2.0; // how much Ctrl+= / Ctrl+- change the font size
 // Cursor trail: time constants (seconds) for leading/trailing corners, and the
 // jump size (in cells) below which the cursor just snaps
 const TRAIL_FAST: f32 = 0.03;
 const TRAIL_SLOW: f32 = 0.12;
 const TRAIL_THRESHOLD: f32 = 2.0;
-const TRAIL_RADIUS: f32 = 4.0; // corner rounding of the trail, in pixels
+const CURSOR_RADIUS: f32 = 4.0; // corner rounding of the cursor and its trail, in pixels
 const SYNC_TIMEOUT: Duration = Duration::from_millis(100);
-const FONT_PATH: &str = "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Medium.ttf";
-const BOLD_FONT_PATH: &str = "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Bold.ttf";
+// Wait until the size stops changing for this long before resizing the grid/shell
+// (holding Ctrl+= or dragging the window would otherwise make tmux redraw constantly)
+const RESIZE_DELAY: Duration = Duration::from_millis(80);
+const FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-Medium.ttf";
+const BOLD_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-Bold.ttf";
+const ITALIC_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-MediumItalic.ttf";
+const BOLD_ITALIC_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-BoldItalic.ttf";
+/// Tried in order for characters the main font doesn't have (missing files are skipped).
+/// Iosevka Term has no Nerd Font build, so icons come from Iosevka's (same cell width).
+const FALLBACK_FONT_PATHS: &[&str] = &[
+    "/usr/share/fonts/TTF/IosevkaNerdFontMono-Medium.ttf",
+    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+];
 
 const FG: Color = Color::new(0.894, 0.894, 0.894, 1.0); // #e4e4e4
 const BG: Color = Color::new(0.094, 0.094, 0.094, 1.0); // #181818
@@ -52,15 +72,125 @@ fn to_color(color: vt100::Color, default: Color) -> Color {
     Color::from_rgba(r, g, b, 255)
 }
 
-/// Collects raw keyboard events (including OS key repeat) as bytes for the shell.
-struct Keyboard {
+/// Turns raw keyboard and mouse events (including OS key repeat) into bytes for the shell.
+struct Input {
     bytes: Vec<u8>,
+    font_size: f32, // Ctrl+= / Ctrl+- / Ctrl+0 change this
+    scroll: i32,    // lines to scroll our own history (+ = up)
+    paste: bool,    // Ctrl+Shift+V was pressed
+
+    // Set every frame from the terminal state
     app_cursor: bool, // apps like zsh/vim ask for "ESC O A" instead of "ESC [ A" arrows
+    alt_screen: bool, // a full-screen app (nvim, less, tmux...) is running
+    mouse_mode: vt100::MouseProtocolMode,
+    mouse_encoding: vt100::MouseProtocolEncoding,
+    metrics: Metrics,
+    rows: u16,
+    cols: u16,
+
+    // Mouse state
+    held: Option<u8>,     // button currently held down
+    last_cell: (u16, u16), // only report motion when the mouse moves to another cell
 }
 
-impl EventHandler for Keyboard {
+impl Input {
+    /// Which cell (row, col) a pixel position is in.
+    fn cell_at(&self, x: f32, y: f32) -> (u16, u16) {
+        let origin = self.metrics.origin(self.rows, self.cols);
+        let col = ((x - origin.x) / self.metrics.cell_width).floor().clamp(0.0, self.cols as f32 - 1.0);
+        let row = ((y - origin.y) / self.metrics.line_height).floor().clamp(0.0, self.rows as f32 - 1.0);
+        (row as u16, col as u16)
+    }
+
+    /// Send a mouse event to the program, in the encoding it asked for.
+    /// `code`: 0/1/2 = left/middle/right, +32 = motion, 64/65 = wheel up/down.
+    fn report_mouse(&mut self, code: u8, (row, col): (u16, u16), release: bool) {
+        let (x, y) = (col as u32 + 1, row as u32 + 1);
+        if self.mouse_encoding == vt100::MouseProtocolEncoding::Sgr {
+            let end = if release { 'm' } else { 'M' };
+            self.bytes.extend(format!("\x1b[<{code};{x};{y}{end}").as_bytes());
+            return;
+        }
+        // Older encodings: each value is 32 + n, as a byte (or a UTF-8 char).
+        // They can't say which button was released, so release is always 3.
+        let code = if release { 3 } else { code as u32 };
+        self.bytes.extend(b"\x1b[M");
+        for n in [code, x, y] {
+            match self.mouse_encoding {
+                vt100::MouseProtocolEncoding::Utf8 => {
+                    let c = char::from_u32(32 + n).unwrap_or(' ');
+                    self.bytes.extend(c.to_string().as_bytes());
+                }
+                _ => self.bytes.push((32 + n).min(255) as u8),
+            }
+        }
+    }
+}
+
+impl EventHandler for Input {
     fn update(&mut self) {}
     fn draw(&mut self) {}
+
+    fn mouse_button_down_event(&mut self, button: MouseButton, x: f32, y: f32) {
+        let code = match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            _ => return,
+        };
+        if self.mouse_mode == vt100::MouseProtocolMode::None {
+            return;
+        }
+        self.held = Some(code);
+        self.last_cell = self.cell_at(x, y);
+        self.report_mouse(code, self.last_cell, false);
+    }
+
+    fn mouse_button_up_event(&mut self, _button: MouseButton, x: f32, y: f32) {
+        let Some(code) = self.held.take() else { return };
+        // X10 mode ("Press") only reports presses
+        if !matches!(self.mouse_mode, vt100::MouseProtocolMode::None | vt100::MouseProtocolMode::Press) {
+            self.report_mouse(code, self.cell_at(x, y), true);
+        }
+    }
+
+    fn mouse_motion_event(&mut self, x: f32, y: f32) {
+        let cell = self.cell_at(x, y);
+        if cell == self.last_cell {
+            return;
+        }
+        self.last_cell = cell;
+        use vt100::MouseProtocolMode as Mode;
+        match (self.mouse_mode, self.held) {
+            (Mode::ButtonMotion | Mode::AnyMotion, Some(code)) => self.report_mouse(code + 32, cell, false), // drag
+            (Mode::AnyMotion, None) => self.report_mouse(3 + 32, cell, false), // hover
+            _ => {}
+        }
+    }
+
+    fn mouse_wheel_event(&mut self, _x: f32, y: f32) {
+        if y == 0.0 {
+            return;
+        }
+        let up = y > 0.0;
+        if self.mouse_mode != vt100::MouseProtocolMode::None {
+            // The program handles the mouse (tmux with `mouse on`, nvim...)
+            let (x, y) = mouse_position();
+            self.report_mouse(if up { 64 } else { 65 }, self.cell_at(x, y), false);
+        } else if self.alt_screen {
+            // Full-screen app without mouse support (less, man...): send arrow keys
+            let arrow = match (up, self.app_cursor) {
+                (true, true) => "\x1bOA",
+                (true, false) => "\x1b[A",
+                (false, true) => "\x1bOB",
+                (false, false) => "\x1b[B",
+            };
+            self.bytes.extend(arrow.repeat(SCROLL_LINES as usize).as_bytes());
+        } else {
+            // Plain shell: scroll our own history
+            self.scroll += if up { SCROLL_LINES } else { -SCROLL_LINES };
+        }
+    }
 
     fn char_event(&mut self, c: char, mods: KeyMods, _repeat: bool) {
         // Ctrl combos are handled in key_down_event
@@ -82,6 +212,20 @@ impl EventHandler for Keyboard {
         };
         let alt = if mods.alt { "\x1b" } else { "" };
         let seq = match key {
+            KeyCode::V if mods.ctrl && mods.shift => return self.paste = true,
+            // Font size
+            KeyCode::Equal | KeyCode::KpAdd if mods.ctrl => {
+                return self.font_size = (self.font_size + FONT_STEP).min(MAX_FONT_SIZE);
+            }
+            KeyCode::Minus | KeyCode::KpSubtract if mods.ctrl => {
+                return self.font_size = (self.font_size - FONT_STEP).max(MIN_FONT_SIZE);
+            }
+            KeyCode::Key0 if mods.ctrl => return self.font_size = FONT_SIZE,
+            // Scroll through history
+            KeyCode::PageUp if mods.shift => return self.scroll += self.rows as i32,
+            KeyCode::PageDown if mods.shift => return self.scroll -= self.rows as i32,
+            KeyCode::PageUp => "\x1b[5~".to_string(),
+            KeyCode::PageDown => "\x1b[6~".to_string(),
             KeyCode::Up => special('A'),
             KeyCode::Down => special('B'),
             KeyCode::Right => special('C'),
@@ -118,10 +262,13 @@ impl EventHandler for Keyboard {
 
 /// Answers queries programs send to the terminal (fzf/nvim wait for these replies),
 /// and tracks "synchronized output" so we don't draw half-finished screens.
+/// Unanswered queries are costly: while tmux waits on one, it holds every Escape
+/// keypress for 500ms (in case it's the start of the reply).
 #[derive(Default)]
 struct Replies {
     bytes: Vec<u8>,
     synced_since: Option<Instant>,
+    cell_px: (u32, u32), // cell (width, height) in pixels, for size queries
 }
 
 impl vt100::Callbacks for Replies {
@@ -145,6 +292,17 @@ impl vt100::Callbacks for Replies {
             (None, None, 'n') if p == 5 => "\x1b[0n".into(),
             // "what kind of terminal are you?"
             (None, None, 'c') => "\x1b[?62;22c".into(),
+            // "how big are you?" in characters (18), pixels (14), or one cell's pixels (16)
+            (None, None, 't') if matches!(p, 14 | 16 | 18) => {
+                let (rows, cols) = screen.size();
+                let (rows, cols) = (rows.get() as u32, cols.get() as u32);
+                let (cell_w, cell_h) = self.cell_px;
+                match p {
+                    18 => format!("\x1b[8;{rows};{cols}t"),
+                    14 => format!("\x1b[4;{};{}t", rows * cell_h, cols * cell_w),
+                    _ => format!("\x1b[6;{cell_h};{cell_w}t"),
+                }
+            }
             // "do you support mode p?" -> only synchronized output (2026)
             (Some(b'?'), Some(b'$'), 'p') => format!("\x1b[?{p};{}$y", if p == 2026 { 2 } else { 0 }),
             // begin/end synchronized output
@@ -156,10 +314,18 @@ impl vt100::Callbacks for Replies {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
-        // "what is your background color?" (nvim uses this to pick light/dark)
-        if matches!(params, [b"11", b"?"]) {
-            self.bytes.extend(b"\x1b]11;rgb:0000/0000/0000\x1b\\");
-        }
+        // "what is your text (10) / background (11) color?" (nvim uses this to pick light/dark)
+        let color = match params {
+            [b"10", b"?"] => (10, FG),
+            [b"11", b"?"] => (11, BG),
+            _ => return,
+        };
+        let hex = |c: f32| (c * 255.0).round() as u8;
+        let (n, Color { r, g, b, .. }) = color;
+        let (r, g, b) = (hex(r), hex(g), hex(b));
+        // X11 style: each channel as 4 hex digits
+        let reply = format!("\x1b]{n};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
+        self.bytes.extend(reply.as_bytes());
     }
 }
 
@@ -174,12 +340,7 @@ struct Trail {
 
 impl Trail {
     fn update(&mut self, target: Rect, cell: Vec2, dt: f32) {
-        let goal = [
-            vec2(target.x, target.y),
-            vec2(target.right(), target.y),
-            vec2(target.right(), target.bottom()),
-            vec2(target.x, target.bottom()),
-        ];
+        let goal = corners(target);
         // Small jumps (typing) snap instantly, like kitty's start threshold.
         // So does the very first frame (no previous target yet).
         if target != self.target {
@@ -200,40 +361,226 @@ impl Trail {
         }
     }
 
-    /// Draws the quad with each corner replaced by a curve, as a triangle fan from the center.
     fn draw(&self, color: Color) {
-        const STEPS: usize = 6; // points per rounded corner
-        let c = self.corners;
-        let mut outline = Vec::with_capacity(4 * (STEPS + 1));
-        for i in 0..4 {
-            let (prev, corner, next) = (c[(i + 3) % 4], c[i], c[(i + 1) % 4]);
-            // Where the curve starts/ends on the two edges (at most half of each edge)
-            let start = corner + (prev - corner).normalize_or_zero() * TRAIL_RADIUS.min(corner.distance(prev) / 2.0);
-            let end = corner + (next - corner).normalize_or_zero() * TRAIL_RADIUS.min(corner.distance(next) / 2.0);
-            // Quadratic bezier from start to end, pulled toward the sharp corner
-            for s in 0..=STEPS {
-                let t = s as f32 / STEPS as f32;
-                outline.push(start.lerp(corner, t).lerp(corner.lerp(end, t), t));
-            }
-        }
-        let center = c.iter().sum::<Vec2>() / 4.0;
-        for i in 0..outline.len() {
-            draw_triangle(center, outline[i], outline[(i + 1) % outline.len()], color);
-        }
+        draw_rounded_quad(self.corners, color);
     }
 }
 
-/// How many rows/cols of text fit in the window.
-fn grid_size(cell_width: f32, line_height: f32) -> (u16, u16) {
-    let rows = ((screen_height() - 2.0 * PAD) / line_height) as u16;
-    let cols = ((screen_width() - 2.0 * PAD) / cell_width) as u16;
-    (rows.max(1), cols.max(1))
+/// The 4 corners of a rect: top-left, top-right, bottom-right, bottom-left.
+fn corners(r: Rect) -> [Vec2; 4] {
+    [vec2(r.x, r.y), vec2(r.right(), r.y), vec2(r.right(), r.bottom()), vec2(r.x, r.bottom())]
+}
+
+/// Draws a quad with each corner replaced by a curve, as a triangle fan from the center.
+fn draw_rounded_quad(c: [Vec2; 4], color: Color) {
+    const STEPS: usize = 6; // points per rounded corner
+    let mut outline = Vec::with_capacity(4 * (STEPS + 1));
+    for i in 0..4 {
+        let (prev, corner, next) = (c[(i + 3) % 4], c[i], c[(i + 1) % 4]);
+        // Where the curve starts/ends on the two edges (at most half of each edge)
+        let start = corner + (prev - corner).normalize_or_zero() * CURSOR_RADIUS.min(corner.distance(prev) / 2.0);
+        let end = corner + (next - corner).normalize_or_zero() * CURSOR_RADIUS.min(corner.distance(next) / 2.0);
+        // Quadratic bezier from start to end, pulled toward the sharp corner
+        for s in 0..=STEPS {
+            let t = s as f32 / STEPS as f32;
+            outline.push(start.lerp(corner, t).lerp(corner.lerp(end, t), t));
+        }
+    }
+    let center = c.iter().sum::<Vec2>() / 4.0;
+    for i in 0..outline.len() {
+        draw_triangle(center, outline[i], outline[(i + 1) % outline.len()], color);
+    }
+}
+
+/// Picks a fallback font for characters the main font is missing (like ⏵).
+struct Fallbacks {
+    main: fontdue::Font, // only used to ask "do you have this character?"
+    fonts: Vec<(Font, fontdue::Font)>,
+    cache: HashMap<char, Option<usize>>,
+}
+
+impl Fallbacks {
+    fn load() -> Self {
+        let parse = |bytes: &[u8]| fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok();
+        let main = parse(&std::fs::read(FONT_PATH).unwrap()).unwrap();
+        let fonts = FALLBACK_FONT_PATHS
+            .iter()
+            .filter_map(|path| {
+                let bytes = std::fs::read(path).ok()?;
+                Some((load_ttf_font_from_bytes(&bytes).ok()?, parse(&bytes)?))
+            })
+            .collect();
+        Fallbacks { main, fonts, cache: HashMap::new() }
+    }
+
+    /// The font to draw `c` with, if the main font doesn't have it.
+    fn get(&mut self, c: char) -> Option<&Font> {
+        let index = *self.cache.entry(c).or_insert_with(|| {
+            if self.main.lookup_glyph_index(c) != 0 {
+                return None;
+            }
+            self.fonts.iter().position(|(_, font)| font.lookup_glyph_index(c) != 0)
+        });
+        index.map(|i| &self.fonts[i].0)
+    }
+}
+
+/// Block elements (▀▄█▌▛...) and box drawing (─│┌╭...) are drawn as shapes that fill the
+/// whole cell, line spacing included, so they join up without gaps (like foot does).
+/// Returns false for any other character.
+fn draw_cell_graphic(c: char, cell: Rect, thickness: f32, color: Color) -> bool {
+    let Rect { x, y, w, h } = cell;
+    // A rect covering fractions of the cell, snapped to whole pixels
+    let part = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let (left, top) = ((x + w * x0).round(), (y + h * y0).round());
+        let (right, bottom) = ((x + w * x1).round(), (y + h * y1).round());
+        draw_rectangle(left, top, right - left, bottom - top, color);
+    };
+    match c as u32 {
+        0x2580 => part(0.0, 0.0, 1.0, 0.5),                                         // ▀
+        n @ 0x2581..=0x2588 => part(0.0, 1.0 - (n - 0x2580) as f32 / 8.0, 1.0, 1.0), // ▁..█
+        n @ 0x2589..=0x258F => part(0.0, 0.0, (0x2590 - n) as f32 / 8.0, 1.0),       // ▉..▏
+        0x2590 => part(0.5, 0.0, 1.0, 1.0),                                         // ▐
+        n @ 0x2591..=0x2593 => {
+            // ░▒▓: the full cell at 25/50/75%
+            draw_rectangle(x, y, w, h, Color { a: color.a * (n - 0x2590) as f32 / 4.0, ..color });
+        }
+        0x2594 => part(0.0, 0.0, 1.0, 1.0 / 8.0), // ▔
+        0x2595 => part(7.0 / 8.0, 0.0, 1.0, 1.0), // ▕
+        n @ 0x2596..=0x259F => {
+            // Quadrants ▖▗▘▙▚▛▜▝▞▟, as bits: upper-left, upper-right, lower-left, lower-right
+            const QUADRANTS: [u8; 10] = [0b0010, 0b0001, 0b1000, 0b1011, 0b1001, 0b1110, 0b1101, 0b0100, 0b0110, 0b0111];
+            let q = QUADRANTS[(n - 0x2596) as usize];
+            if q & 0b1000 != 0 { part(0.0, 0.0, 0.5, 0.5) }
+            if q & 0b0100 != 0 { part(0.5, 0.0, 1.0, 0.5) }
+            if q & 0b0010 != 0 { part(0.0, 0.5, 0.5, 1.0) }
+            if q & 0b0001 != 0 { part(0.5, 0.5, 1.0, 1.0) }
+        }
+        _ => return draw_box_line(c, cell, thickness, color),
+    }
+    true
+}
+
+/// Box drawing lines: each character is "arms" going from the center to the cell edges.
+fn draw_box_line(c: char, cell: Rect, light: f32, color: Color) -> bool {
+    let Rect { x, y, w, h } = cell;
+    // Weight of the arm going [up, right, down, left]: 1 light, 2 heavy, 3 double
+    let arms: [u8; 4] = match c {
+        '─' | '┄' | '┈' | '╌' => [0, 1, 0, 1],
+        '━' | '┅' | '┉' | '╍' => [0, 2, 0, 2],
+        '│' | '┆' | '┊' | '╎' => [1, 0, 1, 0],
+        '┃' | '┇' | '┋' | '╏' => [2, 0, 2, 0],
+        '┌' => [0, 1, 1, 0], '┐' => [0, 0, 1, 1], '└' => [1, 1, 0, 0], '┘' => [1, 0, 0, 1],
+        '┏' => [0, 2, 2, 0], '┓' => [0, 0, 2, 2], '┗' => [2, 2, 0, 0], '┛' => [2, 0, 0, 2],
+        '├' => [1, 1, 1, 0], '┤' => [1, 0, 1, 1], '┬' => [0, 1, 1, 1], '┴' => [1, 1, 0, 1], '┼' => [1, 1, 1, 1],
+        '┣' => [2, 2, 2, 0], '┫' => [2, 0, 2, 2], '┳' => [0, 2, 2, 2], '┻' => [2, 2, 0, 2], '╋' => [2, 2, 2, 2],
+        '═' => [0, 3, 0, 3], '║' => [3, 0, 3, 0],
+        '╔' => [0, 3, 3, 0], '╗' => [0, 0, 3, 3], '╚' => [3, 3, 0, 0], '╝' => [3, 0, 0, 3],
+        '╠' => [3, 3, 3, 0], '╣' => [3, 0, 3, 3], '╦' => [0, 3, 3, 3], '╩' => [3, 3, 0, 3], '╬' => [3, 3, 3, 3],
+        '╴' => [0, 0, 0, 1], '╵' => [1, 0, 0, 0], '╶' => [0, 1, 0, 0], '╷' => [0, 0, 1, 0],
+        '╭' | '╮' | '╯' | '╰' => return draw_rounded_corner(c, cell, light, color),
+        _ => return false,
+    };
+    // Start of a stroke of thickness t centered in the cell, on whole pixels
+    let center_x = |t: f32| (x + (w - t) / 2.0).round();
+    let center_y = |t: f32| (y + (h - t) / 2.0).round();
+    for (side, weight) in arms.into_iter().enumerate() {
+        // Double lines are two light strokes, one on each side of the center
+        let strokes: &[(f32, f32)] = match weight {
+            0 => continue,
+            1 => &[(0.0, light)],
+            2 => &[(0.0, light * 2.0)],
+            _ => &[(-light, light), (light, light)],
+        };
+        for &(offset, t) in strokes {
+            let (vx, hy) = (center_x(t) + offset, center_y(t) + offset);
+            // Each arm reaches past the center by half a stroke so joints are filled
+            let reach = t + light;
+            match side {
+                0 => draw_rectangle(vx, y, t, center_y(t) + reach - y, color),
+                1 => draw_rectangle(center_x(t) - light, hy, x + w - center_x(t) + light, t, color),
+                2 => draw_rectangle(vx, center_y(t) - light, t, y + h - center_y(t) + light, color),
+                _ => draw_rectangle(x, hy, center_x(t) + reach - x, t, color),
+            }
+        }
+    }
+    true
+}
+
+/// ╭╮╯╰: a quarter circle joining a vertical arm and a horizontal arm.
+fn draw_rounded_corner(c: char, cell: Rect, t: f32, color: Color) -> bool {
+    let Rect { x, y, w, h } = cell;
+    // Which way the arms go: dx = +1 right / -1 left, dy = +1 down / -1 up
+    let (dx, dy) = match c {
+        '╭' => (1.0, 1.0),
+        '╮' => (-1.0, 1.0),
+        '╯' => (-1.0, -1.0),
+        _ => (1.0, -1.0), // ╰
+    };
+    let cx = (x + (w - t) / 2.0).round() + t / 2.0;
+    let cy = (y + (h - t) / 2.0).round() + t / 2.0;
+    let r = (w / 2.0).min(h / 2.0);
+    let arc_center = vec2(cx + dx * r, cy + dy * r);
+    let mut points = vec![vec2(cx, if dy > 0.0 { y + h } else { y })];
+    for i in 0..=8 {
+        let a = i as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+        points.push(arc_center + vec2(-dx * r * a.cos(), -dy * r * a.sin()));
+    }
+    points.push(vec2(if dx > 0.0 { x + w } else { x }, cy));
+    for pair in points.windows(2) {
+        draw_line(pair[0].x, pair[0].y, pair[1].x, pair[1].y, t, color);
+    }
+    // Round joints between segments
+    for p in &points[1..points.len() - 1] {
+        draw_circle(p.x, p.y, t / 2.0, color);
+    }
+    true
+}
+
+/// Cell sizes for a given font size.
+#[derive(Clone, Copy, PartialEq)]
+struct Metrics {
+    font_size: f32,
+    cell_width: f32,
+    text_height: f32, // the font's ascent + descent (what the cursor covers)
+    ascent: f32,
+    line_height: f32, // text_height + LINE_SPACING
+}
+
+impl Metrics {
+    fn new(font: &Font, font_size: f32) -> Self {
+        let cell_width = measure_text("M", Some(font), font_size as u16, 1.0).width;
+        // A full block glyph spans the font's whole ascent + descent: that's our text box
+        let block = measure_text("█", Some(font), font_size as u16, 1.0);
+        let (text_height, ascent) = (block.height.round(), block.offset_y.round());
+        let line_height = text_height + LINE_SPACING;
+        Metrics { font_size, cell_width, text_height, ascent, line_height }
+    }
+
+    /// How many rows/cols of text fit in the window.
+    fn grid_size(&self) -> (u16, u16) {
+        let rows = ((screen_height() - 2.0 * PAD) / self.line_height) as u16;
+        let cols = ((screen_width() - 2.0 * PAD) / self.cell_width) as u16;
+        (rows.max(1), cols.max(1))
+    }
+
+    /// Top-left corner of the grid: centered in the window, so the space left over
+    /// after fitting whole cells is split evenly between the sides.
+    fn origin(&self, rows: u16, cols: u16) -> Vec2 {
+        let grid = vec2(cols as f32 * self.cell_width, rows as f32 * self.line_height);
+        ((vec2(screen_width(), screen_height()) - grid) / 2.0).round()
+    }
 }
 
 fn window_conf() -> Conf {
     Conf {
         window_title: "myterminal".to_owned(),
         sample_count: 8, // MSAA: smooth (anti-aliased) edges on the cursor trail
+        platform: macroquad::miniquad::conf::Platform {
+            // Native Wayland skips the Xwayland hop (lower input-to-screen latency)
+            linux_backend: macroquad::miniquad::conf::LinuxBackend::WaylandWithX11Fallback,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -242,12 +589,11 @@ fn window_conf() -> Conf {
 async fn main() {
     let font = load_ttf_font(FONT_PATH).await.unwrap();
     let bold_font = load_ttf_font(BOLD_FONT_PATH).await.unwrap();
-    let cell_width = measure_text("M", Some(&font), FONT_SIZE as u16, 1.0).width;
-    // A full block glyph spans the font's whole ascent + descent: that's our text box
-    let block = measure_text("█", Some(&font), FONT_SIZE as u16, 1.0);
-    let (text_height, ascent) = (block.height.round(), block.offset_y.round());
-    let line_height = text_height + LINE_SPACING;
-    let (mut rows, mut cols) = grid_size(cell_width, line_height);
+    let italic_font = load_ttf_font(ITALIC_FONT_PATH).await.unwrap();
+    let bold_italic_font = load_ttf_font(BOLD_ITALIC_FONT_PATH).await.unwrap();
+    let mut fallbacks = Fallbacks::load();
+    let mut m = Metrics::new(&font, FONT_SIZE);
+    let (mut rows, mut cols) = m.grid_size();
 
     // Spawn the user's shell inside a pseudo-terminal
     let pty = native_pty_system()
@@ -271,7 +617,7 @@ async fn main() {
     let term = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
         nz(rows),
         nz(cols),
-        0,
+        SCROLLBACK,
         Replies::default(),
     )));
     let shell_exited = Arc::new(AtomicBool::new(false));
@@ -297,9 +643,27 @@ async fn main() {
     });
 
     let input_id = macroquad::input::utils::register_input_subscriber();
-    let mut keyboard = Keyboard { bytes: vec![], app_cursor: false };
+    let mut input = Input {
+        bytes: vec![],
+        font_size: FONT_SIZE,
+        scroll: 0,
+        paste: false,
+        app_cursor: false,
+        alt_screen: false,
+        mouse_mode: Default::default(),
+        mouse_encoding: Default::default(),
+        metrics: m,
+        rows,
+        cols,
+        held: None,
+        last_cell: (0, 0),
+    };
     let mut trail = Trail::default();
-    let mut screen = term.lock().unwrap().screen().clone();
+    let mut pending_resize: Option<((u16, u16), Instant)> = None;
+    // What we draw: a copy of the visible cells, taken each frame
+    let mut cells: Vec<Option<vt100::Cell>> = vec![];
+    let mut cursor: Option<(u16, u16)> = None;
+    let mut cursor_style = vt100::CursorStyle::Default; // block, bar or underline (nvim/zsh change it per mode)
 
     loop {
         if shell_exited.load(Ordering::Relaxed) {
@@ -309,80 +673,160 @@ async fn main() {
         {
             let mut term = term.lock().unwrap();
 
-            // Keyboard -> shell
-            keyboard.app_cursor = term.screen().application_cursor();
-            macroquad::input::utils::repeat_all_miniquad_input(&mut keyboard, input_id);
-            if !keyboard.bytes.is_empty() {
-                let _ = writer.lock().unwrap().write_all(&keyboard.bytes);
-                keyboard.bytes.clear();
+            // Keyboard/mouse -> shell. Sending anything jumps back to the bottom of the history.
+            let screen = term.screen();
+            input.app_cursor = screen.application_cursor();
+            input.alt_screen = screen.alternate_screen();
+            input.mouse_mode = screen.mouse_protocol_mode();
+            input.mouse_encoding = screen.mouse_protocol_encoding();
+            (input.metrics, input.rows, input.cols) = (m, rows, cols);
+            macroquad::input::utils::repeat_all_miniquad_input(&mut input, input_id);
+            if std::mem::take(&mut input.paste) {
+                if let Some(text) = macroquad::miniquad::window::clipboard_get() {
+                    // Terminals send Enter as \r, so pasted newlines are too
+                    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+                    if term.screen().bracketed_paste() {
+                        // Wrapped in markers so the app knows it's a paste, not typing (zsh
+                        // won't run pasted lines). Strip any end marker inside the text so it
+                        // can't break out of the paste.
+                        let text = text.replace("\x1b[201~", "");
+                        input.bytes.extend(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+                    } else {
+                        input.bytes.extend(text.as_bytes());
+                    }
+                }
+            }
+            if !input.bytes.is_empty() {
+                let _ = writer.lock().unwrap().write_all(&input.bytes);
+                input.bytes.clear();
+                term.screen_mut().set_scrollback(0);
             }
 
-            // Window resized -> resize grid and tell the shell
-            if grid_size(cell_width, line_height) != (rows, cols) {
-                (rows, cols) = grid_size(cell_width, line_height);
+            // Scroll our own history (mouse wheel in a plain shell, Shift+PageUp/PageDown).
+            // Full-screen apps (alternate screen) have no history to scroll.
+            if input.scroll != 0 && !term.screen().alternate_screen() {
+                let offset = term.screen().scrollback() as i32 + input.scroll;
+                term.screen_mut().set_scrollback(offset.max(0) as usize);
+            }
+            input.scroll = 0;
+
+            // Font size changed -> new cell sizes (the resize below then reflows the grid)
+            if input.font_size != m.font_size {
+                m = Metrics::new(&font, input.font_size);
+                trail = Trail::default();
+            }
+
+            term.callbacks_mut().cell_px = (m.cell_width.round() as u32, m.line_height as u32);
+
+            // Window or font resized -> once the size settles, resize the grid and tell the shell
+            let wanted = m.grid_size();
+            if wanted == (rows, cols) {
+                pending_resize = None;
+            } else if pending_resize.is_none_or(|(size, _)| size != wanted) {
+                pending_resize = Some((wanted, Instant::now()));
+            } else if pending_resize.is_some_and(|(_, since)| since.elapsed() >= RESIZE_DELAY) {
+                pending_resize = None;
+                (rows, cols) = wanted;
                 term.set_size(nz(rows), nz(cols));
                 pty.master
                     .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
                     .unwrap();
             }
 
-            // Take a copy of the screen to draw, unless a program is in the middle of a
+            // Copy the visible cells to draw, unless a program is in the middle of a
             // synchronized update (then keep showing the last complete one, up to SYNC_TIMEOUT)
             let syncing = term.callbacks().synced_since.is_some_and(|t| t.elapsed() < SYNC_TIMEOUT);
-            if !syncing {
-                screen = term.screen().clone();
+            if !syncing || cells.len() != rows as usize * cols as usize {
+                let screen = term.screen();
+                cells.clear();
+                for row in 0..rows {
+                    cells.extend((0..cols).map(|col| screen.cell(row, col).cloned()));
+                }
+                // No cursor while hidden, or while scrolled back into history
+                let visible = !screen.hide_cursor() && screen.scrollback() == 0;
+                cursor = visible.then(|| screen.cursor_position());
+                cursor_style = screen.cursor_style();
             }
         }
 
         // Draw backgrounds first, then text on top (so glyphs aren't clipped by the next cell)
         clear_background(BG);
-        let (cur_row, cur_col) = screen.cursor_position();
-        let show_cursor = !screen.hide_cursor();
-        let cursor_rect = Rect::new(
-            (PAD + cur_col as f32 * cell_width).round(),
-            (PAD + cur_row as f32 * line_height).round() + (LINE_SPACING / 2.0).round(),
-            cell_width,
-            text_height,
-        );
-        trail.update(cursor_rect, vec2(cell_width, line_height), get_frame_time());
+        let Metrics { font_size, cell_width, text_height, ascent, line_height } = m;
+        let text_offset = (LINE_SPACING / 2.0).round();
+        let origin = m.origin(rows, cols);
+        // The cursor hugs the text, not the whole (spaced out) row. Its shape is whatever the
+        // app asked for; the trail chases it, so shape changes morph smoothly too.
+        use vt100::CursorStyle as Style;
+        let block_cursor = matches!(cursor_style, Style::Default | Style::BlinkBlock | Style::SteadyBlock);
+        let cursor_rect = cursor.map(|(row, col)| {
+            let x = (origin.x + col as f32 * cell_width).round();
+            let top = (origin.y + row as f32 * line_height).round() + text_offset;
+            let thin = (font_size / 10.0).round().max(2.0);
+            match cursor_style {
+                Style::BlinkVerticalBar | Style::SteadyVerticalBar => Rect::new(x, top, thin, text_height),
+                Style::BlinkUnderline | Style::SteadyUnderline => Rect::new(x, top + text_height - thin, cell_width, thin),
+                _ => Rect::new(x, top, cell_width, text_height),
+            }
+        });
+        if let Some(rect) = cursor_rect {
+            trail.update(rect, vec2(cell_width, line_height), get_frame_time());
+        }
         for pass in 0..2 {
-            if pass == 1 && show_cursor {
-                trail.draw(FG); // on top of backgrounds, under the text
+            if let (1, Some(rect)) = (pass, cursor_rect) {
+                // On top of backgrounds, under the text
+                trail.draw(FG);
+                draw_rounded_quad(corners(rect), FG);
             }
             for row in 0..rows {
                 for col in 0..cols {
-                    let Some(cell) = screen.cell(row, col) else { continue };
+                    let Some(cell) = &cells[row as usize * cols as usize + col as usize] else { continue };
+                    // A block cursor shows its character inverted
+                    let is_cursor = block_cursor && cursor == Some((row, col));
                     let mut fg = to_color(cell.fgcolor(), FG);
                     let mut bg = to_color(cell.bgcolor(), BG);
                     if cell.inverse() {
                         std::mem::swap(&mut fg, &mut bg);
                     }
-                    if show_cursor && (row, col) == (cur_row, cur_col) {
-                        (fg, bg) = (BG, FG);
+                    if is_cursor {
+                        fg = BG;
                     }
                     if cell.dim() {
                         fg.a = 0.5;
                     }
 
                     // Snap to whole pixels so glyphs stay crisp
-                    let x = (PAD + col as f32 * cell_width).round();
-                    let y = (PAD + row as f32 * line_height).round();
-                    let text_top = y + (LINE_SPACING / 2.0).round();
+                    let x = (origin.x + col as f32 * cell_width).round();
+                    let y = (origin.y + row as f32 * line_height).round();
+                    let text_top = y + text_offset;
                     if pass == 0 {
-                        if show_cursor && (row, col) == (cur_row, cur_col) {
-                            // Cursor hugs the text, not the whole (spaced out) row
-                            draw_rectangle(x, text_top, cell_width, text_height, bg);
-                        } else if bg != BG {
-                            draw_rectangle(x, y, cell_width, line_height, bg);
+                        if bg != BG {
+                            // Cells on the edge of the grid stretch their background to the
+                            // window edge (so e.g. tmux's status bar sits flush at the bottom)
+                            let left = if col == 0 { 0.0 } else { x };
+                            let top = if row == 0 { 0.0 } else { y };
+                            let right = if col == cols - 1 { screen_width() } else { x + cell_width };
+                            let bottom = if row == rows - 1 { screen_height() } else { y + line_height };
+                            draw_rectangle(left, top, right - left, bottom - top, bg);
                         }
                         continue;
                     }
-                    if !cell.has_contents() {
+                    let Some(ch) = cell.contents().chars().next() else { continue };
+                    // Block/box characters fill the whole cell (up to where the next one starts)
+                    let next_x = (origin.x + (col + 1) as f32 * cell_width).round();
+                    let line = (font_size / 14.0).round().max(1.0);
+                    if draw_cell_graphic(ch, Rect::new(x, y, next_x - x, line_height), line, fg) {
                         continue;
                     }
+                    let font = match (fallbacks.get(ch), cell.bold(), cell.italic()) {
+                        (Some(fallback), _, _) => fallback,
+                        (None, false, false) => &font,
+                        (None, true, false) => &bold_font,
+                        (None, false, true) => &italic_font,
+                        (None, true, true) => &bold_italic_font,
+                    };
                     let params = TextParams {
-                        font: Some(if cell.bold() { &bold_font } else { &font }),
-                        font_size: FONT_SIZE as u16,
+                        font: Some(font),
+                        font_size: font_size as u16,
                         color: fg,
                         ..Default::default()
                     };
