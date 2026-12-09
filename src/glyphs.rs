@@ -1,17 +1,23 @@
 //! Text rendering the way Emacs (and GTK apps) do it: FreeType with slight hinting, so
-//! letter stems and the x-height land on whole pixels and stay crisp. Glyphs are drawn
-//! from our own texture atlas at exact pixel positions, with no filtering.
+//! letter stems and the x-height land on whole pixels and stay crisp, and HarfBuzz-style
+//! shaping (rustybuzz) for ligatures. Glyphs are drawn from our own texture atlas at
+//! exact pixel positions, with no filtering.
 
 use freetype::face::LoadFlag;
 use freetype::{Face, Library, RenderMode};
 use macroquad::prelude::*;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 const ATLAS_SIZE: u16 = 2048;
 
 /// Light text on a dark background looks thinner than it should with plain alpha
 /// blending. Raising glyph coverage to 1/TEXT_GAMMA thickens it a little (1.0 = off).
 const TEXT_GAMMA: f32 = 1.25;
+
+/// Shaped runs are cached by their text; start over past this many (rows rarely change,
+/// so this is plenty).
+const MAX_SHAPED_RUNS: usize = 20_000;
 
 /// Where a rendered glyph lives in the atlas, and how to place it relative to the pen.
 #[derive(Clone, Copy)]
@@ -21,12 +27,23 @@ struct Glyph {
     top: f32,  // from the baseline up to the bitmap's top edge
 }
 
+/// One glyph out of the shaper: which glyph, which character (cell) it belongs to,
+/// and how far to nudge it (in ems).
+#[derive(Clone, Copy)]
+struct Shaped {
+    glyph: u32,
+    char_index: usize,
+    x_offset: f32,
+}
+
 pub struct Glyphs {
     _library: Library,
-    styles: Vec<Face>,    // regular, bold, italic, bold italic
+    styles: Vec<Face>, // regular, bold, italic, bold italic
+    style_bytes: Vec<Rc<Vec<u8>>>, // the same font files, for the shaper
     fallbacks: Vec<Face>, // for characters the main font doesn't have (icons, symbols...)
     fallback_for: HashMap<char, Option<usize>>,
-    cache: HashMap<(usize, char, u32), Glyph>, // (face, char, pixel size)
+    cache: HashMap<(usize, u32, u32), Glyph>, // (face, glyph id, pixel size)
+    shaped: HashMap<(usize, String), Rc<[Shaped]>>,
     size: u32,
 
     atlas: Texture2D,
@@ -39,19 +56,22 @@ impl Glyphs {
     /// `styles`: regular, bold, italic, bold italic. Missing fallback files are skipped.
     pub fn new(styles: [&str; 4], fallbacks: &[&str]) -> Self {
         let library = Library::init().expect("FreeType init failed");
-        let styles = styles
+        let style_bytes: Vec<_> = styles
             .iter()
-            .map(|path| library.new_face(path, 0).unwrap_or_else(|e| panic!("can't load font {path}: {e}")))
+            .map(|path| Rc::new(std::fs::read(path).unwrap_or_else(|e| panic!("can't read font {path}: {e}"))))
             .collect();
+        let styles = style_bytes.iter().map(|bytes| library.new_memory_face(bytes.clone(), 0).unwrap()).collect();
         let fallbacks = fallbacks.iter().filter_map(|path| library.new_face(path, 0).ok()).collect();
         let atlas = Texture2D::from_rgba8(ATLAS_SIZE, ATLAS_SIZE, &vec![0; ATLAS_SIZE as usize * ATLAS_SIZE as usize * 4]);
         atlas.set_filter(FilterMode::Nearest);
         Glyphs {
             _library: library,
             styles,
+            style_bytes,
             fallbacks,
             fallback_for: HashMap::new(),
             cache: HashMap::new(),
+            shaped: HashMap::new(),
             size: 0,
             atlas,
             pen: (0, 0),
@@ -75,41 +95,109 @@ impl Glyphs {
         (cell_width, ascent, descent)
     }
 
-    /// Draw one character with its pen at (x, baseline).
-    pub fn draw(&mut self, c: char, bold: bool, italic: bool, x: f32, baseline: f32, color: Color) {
-        let face = self.face_for(c, bold, italic);
-        let Some(glyph) = self.glyph(face, c) else { return };
-        if glyph.uv.w == 0.0 {
-            return;
-        }
-        let params = DrawTextureParams { source: Some(glyph.uv), ..Default::default() };
-        draw_texture_ex(&self.atlas, x + glyph.left, baseline - glyph.top, color, params);
+    /// Whether `c` has to come from a fallback font (so it can't be shaped with its
+    /// neighbours).
+    pub fn needs_fallback(&mut self, c: char) -> bool {
+        self.fallback_index(c).is_some()
     }
 
-    /// Which face to use: the requested style, or the first fallback that has `c`.
-    /// Faces are numbered styles first, then fallbacks.
-    fn face_for(&mut self, c: char, bold: bool, italic: bool) -> usize {
+    /// Draw one character on its own, with its pen at (x, baseline).
+    pub fn draw(&mut self, c: char, bold: bool, italic: bool, x: f32, baseline: f32, color: Color) {
+        let face = match self.fallback_index(c) {
+            Some(i) => self.styles.len() + i,
+            None => style(bold, italic),
+        };
+        let glyph = self.face(face).get_char_index(c as usize).unwrap_or(0);
+        self.draw_glyph(face, glyph, x, baseline, color);
+    }
+
+    /// Draw a run of same-style characters, shaped together so ligatures (-> => !=)
+    /// form. Character i is drawn at xs[i] in colors[i].
+    pub fn draw_run(&mut self, chars: &[char], bold: bool, italic: bool, xs: &[f32], baseline: f32, colors: &[Color]) {
+        let face = style(bold, italic);
+        let shaped = self.shape(face, chars.iter().collect());
+        for s in shaped.iter() {
+            let x = xs[s.char_index] + (s.x_offset * self.size as f32).round();
+            self.draw_glyph(face, s.glyph, x, baseline, colors[s.char_index]);
+        }
+    }
+
+    /// The fallback font to use for `c`, if the main font doesn't have it.
+    fn fallback_index(&mut self, c: char) -> Option<usize> {
         let Glyphs { styles, fallbacks, fallback_for, .. } = self;
-        let fallback = *fallback_for.entry(c).or_insert_with(|| {
+        *fallback_for.entry(c).or_insert_with(|| {
             if styles[0].get_char_index(c as usize).is_some() {
                 return None;
             }
             fallbacks.iter().position(|face| face.get_char_index(c as usize).is_some())
-        });
-        match fallback {
-            Some(i) => styles.len() + i,
-            None => bold as usize + 2 * italic as usize,
+        })
+    }
+
+    /// Faces are numbered styles first, then fallbacks.
+    fn face(&self, face: usize) -> &Face {
+        match face.checked_sub(self.styles.len()) {
+            Some(i) => &self.fallbacks[i],
+            None => &self.styles[face],
         }
     }
 
-    fn glyph(&mut self, face: usize, c: char) -> Option<Glyph> {
-        let key = (face, c, self.size);
-        if let Some(glyph) = self.cache.get(&key) {
-            return Some(*glyph);
+    fn shape(&mut self, face: usize, text: String) -> Rc<[Shaped]> {
+        if let Some(shaped) = self.shaped.get(&(face, text.clone())) {
+            return shaped.clone();
         }
-        let ft = if face < self.styles.len() { &self.styles[face] } else { &self.fallbacks[face - self.styles.len()] };
+        let shaped: Rc<[Shaped]> = match rustybuzz::Face::from_slice(&self.style_bytes[face], 0) {
+            Some(rb) => {
+                let mut buffer = rustybuzz::UnicodeBuffer::new();
+                buffer.push_str(&text);
+                let out = rustybuzz::shape(&rb, &[], buffer);
+                let em = rb.units_per_em() as f32;
+                // Clusters are byte offsets into the text; we want character (cell) indices
+                let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+                out.glyph_infos()
+                    .iter()
+                    .zip(out.glyph_positions())
+                    .map(|(info, pos)| Shaped {
+                        glyph: info.glyph_id,
+                        char_index: starts.partition_point(|&start| start <= info.cluster as usize) - 1,
+                        x_offset: pos.x_offset as f32 / em,
+                    })
+                    .collect()
+            }
+            // Can't shape: one glyph per character
+            None => text
+                .chars()
+                .enumerate()
+                .map(|(i, c)| Shaped {
+                    glyph: self.styles[face].get_char_index(c as usize).unwrap_or(0),
+                    char_index: i,
+                    x_offset: 0.0,
+                })
+                .collect(),
+        };
+        if self.shaped.len() > MAX_SHAPED_RUNS {
+            self.shaped.clear();
+        }
+        self.shaped.insert((face, text), shaped.clone());
+        shaped
+    }
+
+    fn draw_glyph(&mut self, face: usize, glyph: u32, x: f32, baseline: f32, color: Color) {
+        let Some(g) = self.rasterize(face, glyph) else { return };
+        if g.uv.w == 0.0 {
+            return;
+        }
+        let params = DrawTextureParams { source: Some(g.uv), ..Default::default() };
+        draw_texture_ex(&self.atlas, x + g.left, baseline - g.top, color, params);
+    }
+
+    fn rasterize(&mut self, face: usize, glyph: u32) -> Option<Glyph> {
+        let key = (face, glyph, self.size);
+        if let Some(g) = self.cache.get(&key) {
+            return Some(*g);
+        }
+        let ft = self.face(face);
         // TARGET_LIGHT = "slight" hinting: snaps vertically only, keeps letter shapes
-        ft.load_char(c as usize, LoadFlag::TARGET_LIGHT).ok()?;
+        ft.load_glyph(glyph, LoadFlag::TARGET_LIGHT).ok()?;
         let slot = ft.glyph();
         slot.render_glyph(RenderMode::Light).ok()?;
         let bitmap = slot.bitmap();
@@ -128,9 +216,9 @@ impl Glyphs {
         }
 
         let uv = self.pack(w, h, rgba);
-        let glyph = Glyph { uv, left, top };
-        self.cache.insert(key, glyph);
-        Some(glyph)
+        let g = Glyph { uv, left, top };
+        self.cache.insert(key, g);
+        Some(g)
     }
 
     /// Copy a glyph bitmap into the atlas and return where it went.
@@ -156,4 +244,9 @@ impl Glyphs {
         self.shelf_height = self.shelf_height.max(h);
         Rect::new(x as f32, y as f32, w as f32, h as f32)
     }
+}
+
+/// Index of the style face: regular, bold, italic, bold italic.
+fn style(bold: bool, italic: bool) -> usize {
+    bold as usize + 2 * italic as usize
 }

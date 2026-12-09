@@ -540,6 +540,115 @@ impl Metrics {
     }
 }
 
+/// Where the grid is on screen this frame.
+#[derive(Clone, Copy)]
+struct Layout {
+    m: Metrics,
+    origin: Vec2,
+    rows: u16,
+    cols: u16,
+}
+
+impl Layout {
+    /// Left edge of a column, snapped to whole pixels so glyphs stay crisp.
+    fn x(&self, col: u16) -> f32 {
+        (self.origin.x + col as f32 * self.m.cell_width).round()
+    }
+
+    /// Top of a row.
+    fn y(&self, row: u16) -> f32 {
+        (self.origin.y + row as f32 * self.m.line_height).round()
+    }
+}
+
+/// Draws one row of cells with its top at `y`: backgrounds in pass 0, text in pass 1.
+/// `row` decides which window edges the backgrounds stretch to; `block_cursor` is the
+/// column whose character is drawn inverted (under a block cursor).
+fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Cell>], y: f32, pass: u8, block_cursor: Option<u16>) {
+    let Metrics { font_size, cell_width, ascent, line_height, .. } = l.m;
+    let baseline = y + (LINE_SPACING / 2.0).round() + ascent;
+    // Same-style text is collected into a run and shaped together (for ligatures)
+    let mut run = Run::default();
+    for (col, cell) in cells.iter().enumerate() {
+        let col = col as u16;
+        let Some(cell) = cell else { continue };
+        let mut fg = to_color(cell.fgcolor(), FG);
+        let mut bg = to_color(cell.bgcolor(), BG);
+        if cell.inverse() {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if block_cursor == Some(col) {
+            fg = BG;
+        }
+        if cell.dim() {
+            fg.a = 0.5;
+        }
+        let x = l.x(col);
+
+        if pass == 0 {
+            if bg != BG {
+                // Cells on the edge of the grid stretch their background to the
+                // window edge (so e.g. tmux's status bar sits flush at the bottom)
+                let left = if col == 0 { 0.0 } else { x };
+                let top = if row == 0 { 0.0 } else { y };
+                let right = if col == l.cols - 1 { screen_width() } else { x + cell_width };
+                let bottom = if row == l.rows - 1 { screen_height() } else { y + line_height };
+                draw_rectangle(left, top, right - left, bottom - top, bg);
+            }
+            continue;
+        }
+
+        if cell.underline() {
+            draw_line(x, baseline + 2.0, x + cell_width, baseline + 2.0, 1.0, fg);
+        }
+        let Some(ch) = cell.contents().chars().next() else {
+            run.flush(glyphs, baseline);
+            continue;
+        };
+        // Block/box characters fill the whole cell (up to where the next one starts)
+        let line = (font_size / 14.0).round().max(1.0);
+        if draw_cell_graphic(ch, Rect::new(x, y, l.x(col + 1) - x, line_height), line, fg) {
+            run.flush(glyphs, baseline);
+            continue;
+        }
+        // Wide characters and ones from fallback fonts (icons...) are drawn on their own
+        if cell.is_wide() || glyphs.needs_fallback(ch) {
+            run.flush(glyphs, baseline);
+            glyphs.draw(ch, cell.bold(), cell.italic(), x, baseline, fg);
+            continue;
+        }
+        if !run.chars.is_empty() && run.style != (cell.bold(), cell.italic()) {
+            run.flush(glyphs, baseline);
+        }
+        run.style = (cell.bold(), cell.italic());
+        run.chars.push(ch);
+        run.xs.push(x);
+        run.colors.push(fg);
+    }
+    run.flush(glyphs, baseline);
+}
+
+/// Consecutive same-style characters on a row, waiting to be shaped and drawn.
+#[derive(Default)]
+struct Run {
+    chars: Vec<char>,
+    xs: Vec<f32>,
+    colors: Vec<Color>,
+    style: (bool, bool), // bold, italic
+}
+
+impl Run {
+    fn flush(&mut self, glyphs: &mut Glyphs, baseline: f32) {
+        if !self.chars.is_empty() {
+            let (bold, italic) = self.style;
+            glyphs.draw_run(&self.chars, bold, italic, &self.xs, baseline, &self.colors);
+        }
+        self.chars.clear();
+        self.xs.clear();
+        self.colors.clear();
+    }
+}
+
 fn window_conf() -> Conf {
     Conf {
         window_title: "myterminal".to_owned(),
@@ -715,9 +824,10 @@ async fn main() {
 
         // Draw backgrounds first, then text on top (so glyphs aren't clipped by the next cell)
         clear_background(BG);
-        let Metrics { font_size, cell_width, text_height, ascent, line_height } = m;
+        let Metrics { font_size, cell_width, text_height, line_height, .. } = m;
         let text_offset = (LINE_SPACING / 2.0).round();
         let origin = m.origin(rows, cols);
+        let layout = Layout { m, origin, rows, cols };
         // The cursor hugs the text, not the whole (spaced out) row. Its shape is whatever the
         // app asked for; the trail chases it, so shape changes morph smoothly too.
         use vt100::CursorStyle as Style;
@@ -735,58 +845,16 @@ async fn main() {
         if let Some(rect) = cursor_rect {
             trail.update(rect, vec2(cell_width, line_height), get_frame_time());
         }
-        for pass in 0..2 {
+        for pass in 0..2u8 {
             if let (1, Some(rect)) = (pass, cursor_rect) {
                 // On top of backgrounds, under the text
                 trail.draw(FG);
                 draw_rounded_quad(corners(rect), FG);
             }
             for row in 0..rows {
-                for col in 0..cols {
-                    let Some(cell) = &cells[row as usize * cols as usize + col as usize] else { continue };
-                    // A block cursor shows its character inverted
-                    let is_cursor = block_cursor && cursor == Some((row, col));
-                    let mut fg = to_color(cell.fgcolor(), FG);
-                    let mut bg = to_color(cell.bgcolor(), BG);
-                    if cell.inverse() {
-                        std::mem::swap(&mut fg, &mut bg);
-                    }
-                    if is_cursor {
-                        fg = BG;
-                    }
-                    if cell.dim() {
-                        fg.a = 0.5;
-                    }
-
-                    // Snap to whole pixels so glyphs stay crisp
-                    let x = (origin.x + col as f32 * cell_width).round();
-                    let y = (origin.y + row as f32 * line_height).round();
-                    let text_top = y + text_offset;
-                    if pass == 0 {
-                        if bg != BG {
-                            // Cells on the edge of the grid stretch their background to the
-                            // window edge (so e.g. tmux's status bar sits flush at the bottom)
-                            let left = if col == 0 { 0.0 } else { x };
-                            let top = if row == 0 { 0.0 } else { y };
-                            let right = if col == cols - 1 { screen_width() } else { x + cell_width };
-                            let bottom = if row == rows - 1 { screen_height() } else { y + line_height };
-                            draw_rectangle(left, top, right - left, bottom - top, bg);
-                        }
-                        continue;
-                    }
-                    let Some(ch) = cell.contents().chars().next() else { continue };
-                    // Block/box characters fill the whole cell (up to where the next one starts)
-                    let next_x = (origin.x + (col + 1) as f32 * cell_width).round();
-                    let line = (font_size / 14.0).round().max(1.0);
-                    if draw_cell_graphic(ch, Rect::new(x, y, next_x - x, line_height), line, fg) {
-                        continue;
-                    }
-                    let baseline = text_top + ascent;
-                    glyphs.draw(ch, cell.bold(), cell.italic(), x, baseline, fg);
-                    if cell.underline() {
-                        draw_line(x, baseline + 2.0, x + cell_width, baseline + 2.0, 1.0, fg);
-                    }
-                }
+                let row_cells = &cells[row as usize * cols as usize..(row as usize + 1) * cols as usize];
+                let inverted = cursor.filter(|&(r, _)| block_cursor && r == row).map(|(_, c)| c);
+                draw_row(&mut glyphs, &layout, row, row_cells, layout.y(row), pass, inverted);
             }
         }
 
