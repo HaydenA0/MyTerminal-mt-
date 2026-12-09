@@ -1,5 +1,6 @@
 mod glyphs;
 mod links;
+mod scroll;
 
 use glyphs::Glyphs;
 use macroquad::miniquad::{EventHandler, KeyMods, MouseButton};
@@ -343,6 +344,13 @@ impl vt100::Callbacks for Replies {
         let reply = format!("\x1b]{n};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
         self.bytes.extend(reply.as_bytes());
     }
+}
+
+/// Clip drawing to a screen rect (None = no clipping).
+fn set_clip(rect: Option<Rect>) {
+    let clip = rect.map(|r| (r.x as i32, r.y as i32, r.w as i32, r.h as i32));
+    // Safety: only touches macroquad's draw state, from the main thread
+    unsafe { get_internal_gl() }.quad_gl.scissor(clip);
 }
 
 fn ctrl_down() -> bool {
@@ -789,6 +797,7 @@ async fn main() {
     };
     let mut trail = Trail::default();
     let mut glow = Glow::default();
+    let mut smooth = scroll::SmoothScroll::default();
     let mut pointer = false; // showing the hand pointer (over a link)
     let mut pending_resize: Option<((u16, u16), Instant)> = None;
     // What we draw: a copy of the visible cells, taken each frame
@@ -877,6 +886,7 @@ async fn main() {
                 let visible = !screen.hide_cursor() && screen.scrollback() == 0;
                 cursor = visible.then(|| screen.cursor_position());
                 cursor_style = screen.cursor_style();
+                smooth.update(&cells, rows, cols);
             }
         }
 
@@ -910,9 +920,15 @@ async fn main() {
         // app asked for; the trail chases it, so shape changes morph smoothly too.
         use vt100::CursorStyle as Style;
         let block_cursor = matches!(cursor_style, Style::Default | Style::BlinkBlock | Style::SteadyBlock);
+        // Smooth scrolling: the region that just scrolled is drawn shifted, easing into place
+        let scrolling = smooth.current().map(|(anim, lines)| (anim, (lines * line_height).round()));
+        let shift_of = |row: u16| match &scrolling {
+            Some((anim, shift)) if (anim.top..=anim.bottom).contains(&row) => *shift,
+            _ => 0.0,
+        };
         let cursor_rect = cursor.map(|(row, col)| {
             let x = (origin.x + col as f32 * cell_width).round();
-            let top = (origin.y + row as f32 * line_height).round() + text_offset;
+            let top = (origin.y + row as f32 * line_height).round() + text_offset + shift_of(row);
             let thin = (font_size / 10.0).round().max(2.0);
             match cursor_style {
                 Style::BlinkVerticalBar | Style::SteadyVerticalBar => Rect::new(x, top, thin, text_height),
@@ -930,10 +946,28 @@ async fn main() {
                 trail.draw(FG);
                 draw_rounded_quad(corners(rect), CURSOR_RADIUS, FG);
             }
-            for row in 0..rows {
-                let row_cells = &cells[row as usize * cols as usize..(row as usize + 1) * cols as usize];
-                let inverted = cursor.filter(|&(r, _)| block_cursor && r == row).map(|(_, c)| c);
-                draw_row(&mut glyphs, &layout, row, row_cells, layout.y(row), pass, inverted);
+            let row_cells = |row: u16| &cells[row as usize * cols as usize..(row as usize + 1) * cols as usize];
+            let inverted = |row: u16| cursor.filter(|&(r, _)| block_cursor && r == row).map(|(_, c)| c);
+            let in_region = |row: u16| scrolling.as_ref().is_some_and(|(anim, _)| (anim.top..=anim.bottom).contains(&row));
+            for row in (0..rows).filter(|&row| !in_region(row)) {
+                draw_row(&mut glyphs, &layout, row, row_cells(row), layout.y(row), pass, inverted(row));
+            }
+            // Rows in the scrolling region are clipped to it, so they slide under the
+            // rows around it (nvim's statusline, tmux's bar) instead of over them.
+            // The rows that just scrolled out slide away instead of vanishing.
+            if let Some((anim, shift)) = &scrolling {
+                let top = if anim.top == 0 { 0.0 } else { layout.y(anim.top) };
+                let bottom = if anim.bottom == rows - 1 { screen_height() } else { layout.y(anim.bottom + 1) };
+                set_clip(Some(Rect::new(0.0, top, screen_width(), bottom - top)));
+                for row in anim.top..=anim.bottom {
+                    draw_row(&mut glyphs, &layout, row, row_cells(row), layout.y(row) + shift, pass, inverted(row));
+                }
+                for (row, leaving) in &anim.leaving {
+                    let y = (origin.y + *row as f32 * line_height).round() + shift;
+                    let edge_row = (*row).clamp(0, rows as i32 - 1) as u16;
+                    draw_row(&mut glyphs, &layout, edge_row, leaving, y, pass, None);
+                }
+                set_clip(None);
             }
         }
         if let Some((row, link)) = &hovered {
