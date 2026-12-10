@@ -18,6 +18,7 @@ const MAX_FONT_SIZE: f32 = 72.0;
 const SCROLLBACK: usize = 10_000; // lines of history kept
 const SCROLL_LINES: i32 = 3; // lines per mouse wheel notch
 const LINE_SPACING: f32 = 6.0; // extra space between rows (the cursor doesn't grow with it)
+const LETTER_SPACING: f32 = 1.0; // extra space between characters, in whole pixels
 const PAD: f32 = 0.0; // minimum space around the grid (leftover space is split evenly)
 const FONT_STEP: f32 = 2.0; // how much Ctrl+= / Ctrl+- change the font size
 // Cursor trail: time constants (seconds) for leading/trailing corners, and the
@@ -38,9 +39,9 @@ const SYNC_TIMEOUT: Duration = Duration::from_millis(100);
 // (holding Ctrl+= or dragging the window would otherwise make tmux redraw constantly)
 const RESIZE_DELAY: Duration = Duration::from_millis(80);
 const FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-Medium.ttf";
-const BOLD_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-Bold.ttf";
+const BOLD_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-ExtraBold.ttf";
 const ITALIC_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-MediumItalic.ttf";
-const BOLD_ITALIC_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-BoldItalic.ttf";
+const BOLD_ITALIC_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-ExtraBoldItalic.ttf";
 /// Tried in order for characters the main font doesn't have (missing files are skipped).
 /// Iosevka Term has no Nerd Font build, so icons come from Iosevka's (same cell width).
 const FALLBACK_FONT_PATHS: &[&str] = &[
@@ -582,7 +583,8 @@ struct Metrics {
 impl Metrics {
     fn new(glyphs: &mut Glyphs, font_size: f32) -> Self {
         // Whole pixels from the hinted font, so every cell starts on a pixel boundary
-        let (cell_width, ascent, descent) = glyphs.set_size(font_size);
+        let (advance, ascent, descent) = glyphs.set_size(font_size);
+        let cell_width = advance + LETTER_SPACING;
         let text_height = ascent + descent;
         let line_height = text_height + LINE_SPACING;
         Metrics { font_size, cell_width, text_height, ascent, line_height }
@@ -647,6 +649,8 @@ fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Ce
             fg.a = 0.5;
         }
         let x = l.x(col);
+        // Characters sit in the middle of their (letter-spaced) cell
+        let text_x = x + (LETTER_SPACING / 2.0).floor();
 
         if pass == 0 {
             if bg != BG {
@@ -677,7 +681,7 @@ fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Ce
         // Wide characters and ones from fallback fonts (icons...) are drawn on their own
         if cell.is_wide() || glyphs.needs_fallback(ch) {
             run.flush(glyphs, baseline);
-            glyphs.draw(ch, cell.bold(), cell.italic(), x, baseline, fg);
+            glyphs.draw(ch, cell.bold(), cell.italic(), text_x, baseline, fg);
             continue;
         }
         if !run.chars.is_empty() && run.style != (cell.bold(), cell.italic()) {
@@ -685,7 +689,7 @@ fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Ce
         }
         run.style = (cell.bold(), cell.italic());
         run.chars.push(ch);
-        run.xs.push(x);
+        run.xs.push(text_x);
         run.colors.push(fg);
     }
     run.flush(glyphs, baseline);

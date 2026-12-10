@@ -45,6 +45,7 @@ pub struct Glyphs {
     cache: HashMap<(usize, u32, u32), Glyph>, // (face, glyph id, pixel size)
     shaped: HashMap<(usize, String), Rc<[Shaped]>>,
     size: u32,
+    advance: f32, // the font's own (hinted) character width at this size
 
     atlas: Texture2D,
     // Shelf packing: glyphs are placed left to right in rows ("shelves")
@@ -73,6 +74,7 @@ impl Glyphs {
             cache: HashMap::new(),
             shaped: HashMap::new(),
             size: 0,
+            advance: 0.0,
             atlas,
             pen: (0, 0),
             shelf_height: 0,
@@ -91,8 +93,8 @@ impl Glyphs {
         let ascent = (metrics.ascender as f32 / 64.0).ceil();
         let descent = (-metrics.descender as f32 / 64.0).ceil();
         let _ = face.load_char('M' as usize, LoadFlag::TARGET_LIGHT);
-        let cell_width = (face.glyph().advance().x as f32 / 64.0).round();
-        (cell_width, ascent, descent)
+        self.advance = (face.glyph().advance().x as f32 / 64.0).round();
+        (self.advance, ascent, descent)
     }
 
     /// Whether `c` has to come from a fallback font (so it can't be shaped with its
@@ -116,9 +118,27 @@ impl Glyphs {
     pub fn draw_run(&mut self, chars: &[char], bold: bool, italic: bool, xs: &[f32], baseline: f32, colors: &[Color]) {
         let face = style(bold, italic);
         let shaped = self.shape(face, chars.iter().collect());
-        for s in shaped.iter() {
-            let x = xs[s.char_index] + (s.x_offset * self.size as f32).round();
-            self.draw_glyph(face, s.glyph, x, baseline, colors[s.char_index]);
+        // Ligature pieces are glyphs the shaper swapped in. They're designed to touch at
+        // the font's own width, so letter spacing would open seams between them: draw
+        // each connected ligature at that width instead, centered over its cells.
+        let swapped: Vec<bool> = shaped
+            .iter()
+            .map(|s| self.styles[face].get_char_index(chars[s.char_index] as usize) != Some(s.glyph))
+            .collect();
+        let mut i = 0;
+        while i < shaped.len() {
+            let mut end = i + 1;
+            while swapped[i] && end < shaped.len() && swapped[end] && shaped[end].char_index == shaped[end - 1].char_index + 1 {
+                end += 1;
+            }
+            let (first, last) = (shaped[i].char_index, shaped[end - 1].char_index);
+            let natural = (last - first) as f32 * self.advance;
+            let start = xs[first] + ((xs[last] - xs[first] - natural) / 2.0).round();
+            for s in &shaped[i..end] {
+                let x = start + (s.char_index - first) as f32 * self.advance + (s.x_offset * self.size as f32).round();
+                self.draw_glyph(face, s.glyph, x, baseline, colors[s.char_index]);
+            }
+            i = end;
         }
     }
 
