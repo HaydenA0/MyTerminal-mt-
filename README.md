@@ -19,7 +19,7 @@ looking good and feeling snappy.
 
 ## Build and install
 
-Needs Rust, FreeType, and the fonts below.
+Needs Rust, FreeType, fontconfig, and the default fonts (see Settings).
 
 ```sh
 make                # build (as your user)
@@ -29,12 +29,24 @@ sudo make uninstall
 
 To make it your terminal in sway, set `set $term mt` in `~/.config/sway/config`.
 
-## Fonts
+## Settings
 
-Font paths are set at the top of `src/main.rs`:
+Everything is set in `~/.config/mt/mt.conf`: fonts, size, spacing, colors, scrolling and
+the cursor. mt creates it with every setting and its default on first run (the same as
+[`mt.conf`](mt.conf) here). Saving it applies the changes right away, no restart or
+recompile; mistakes show up in a red bar at the bottom.
 
-- Text: **Iosevka Term** (Medium, ExtraBold, and their italics)
-- Fallbacks, for icons and symbols: Iosevka Nerd Font Mono, Noto Sans Symbols (2), Noto Sans Mono, DejaVu Sans
+Fonts are given by name, as `fc-list : family` shows them, for example:
+
+```
+font = Terminess Nerd Font Mono
+font_weight = regular
+bold_weight = bold
+```
+
+The defaults are **Iosevka Term** (Medium, ExtraBold), with Iosevka Nerd Font Mono, Noto
+Sans Symbols, Noto Sans Mono and DejaVu Sans for icons and symbols. Bitmap fonts like
+Terminess are drawn from their hand-made pixels at the sizes they come in.
 
 ## Keys
 
@@ -44,11 +56,3 @@ Font paths are set at the top of `src/main.rs`:
 | Ctrl+Shift+V | Paste |
 | Shift+PageUp / PageDown | Scroll history (also the mouse wheel outside tmux) |
 | Ctrl+click | Open the link or path under the mouse |
-
-## Tweaking
-
-Everything is a constant near the top of its file:
-
-- `src/main.rs`: colours, font size, line and letter spacing, cursor trail and glow
-- `src/glyphs.rs`: text weight (`TEXT_GAMMA`)
-- `src/scroll.rs`: scroll animation length

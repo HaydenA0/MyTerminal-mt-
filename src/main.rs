@@ -1,7 +1,9 @@
+mod config;
 mod glyphs;
 mod links;
 mod scroll;
 
+use config::Config;
 use glyphs::Glyphs;
 use macroquad::miniquad::{EventHandler, KeyMods, MouseButton};
 use macroquad::prelude::*;
@@ -12,63 +14,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const FONT_SIZE: f32 = 20.0; // default; Ctrl+= / Ctrl+- / Ctrl+0 change it at runtime
+// Everything else is in the config file (see config.rs and mt.conf)
 const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 72.0;
-const SCROLLBACK: usize = 10_000; // lines of history kept
-const SCROLL_LINES: i32 = 3; // lines per mouse wheel notch
-const LINE_SPACING: f32 = 6.0; // extra space between rows (the cursor doesn't grow with it)
-const LETTER_SPACING: f32 = 1.0; // extra space between characters, in whole pixels
-const PAD: f32 = 0.0; // minimum space around the grid (leftover space is split evenly)
-const FONT_STEP: f32 = 2.0; // how much Ctrl+= / Ctrl+- change the font size
-// Cursor trail: time constants (seconds) for leading/trailing corners, and the
-// jump size (in cells) below which the cursor just snaps
-const TRAIL_FAST: f32 = 0.03;
-const TRAIL_SLOW: f32 = 0.12;
-const TRAIL_THRESHOLD: f32 = 2.0;
-const CURSOR_RADIUS: f32 = 4.0; // corner rounding of the cursor and its trail, in pixels
-// Cursor glow: how far the halo reaches (pixels), how strong it is at rest, and the
-// gentle pulse it gives once the cursor has been still for GLOW_DELAY seconds
-const GLOW_SPREAD: f32 = 10.0;
-const GLOW_STRENGTH: f32 = 0.12;
-const GLOW_PULSE: f32 = 0.25;
-const GLOW_DELAY: f32 = 0.3;
-const GLOW_PULSE_TIME: f32 = 0.8;
 const SYNC_TIMEOUT: Duration = Duration::from_millis(100);
 // Wait until the size stops changing for this long before resizing the grid/shell
 // (holding Ctrl+= or dragging the window would otherwise make tmux redraw constantly)
 const RESIZE_DELAY: Duration = Duration::from_millis(80);
-const FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-Medium.ttf";
-const BOLD_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-ExtraBold.ttf";
-const ITALIC_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-MediumItalic.ttf";
-const BOLD_ITALIC_FONT_PATH: &str = "/usr/share/fonts/TTF/IosevkaTerm-ExtraBoldItalic.ttf";
-/// Tried in order for characters the main font doesn't have (missing files are skipped).
-/// Iosevka Term has no Nerd Font build, so icons come from Iosevka's (same cell width).
-const FALLBACK_FONT_PATHS: &[&str] = &[
-    "/usr/share/fonts/TTF/IosevkaNerdFontMono-Medium.ttf",
-    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-];
-
-const FG: Color = Color::new(0.894, 0.894, 0.894, 1.0); // #e4e4e4
-const BG: Color = Color::new(0.094, 0.094, 0.094, 1.0); // #181818
-
-/// The 16 basic ANSI colors (normal 0-7, bright 8-15).
-const ANSI: [(u8, u8, u8); 16] = [
-    (0, 0, 0), (205, 49, 49), (13, 188, 121), (229, 229, 16),
-    (36, 114, 200), (188, 63, 188), (17, 168, 205), (229, 229, 229),
-    (102, 102, 102), (241, 76, 76), (35, 209, 139), (245, 245, 67),
-    (59, 142, 234), (214, 112, 214), (41, 184, 219), (255, 255, 255),
-];
+// How often to check whether the config file was saved
+const CONFIG_CHECK: Duration = Duration::from_millis(250);
+// How long a config error stays on screen
+const ERROR_TIME: Duration = Duration::from_secs(10);
 
 /// Turn a terminal color into a macroquad color (`default` for "no color set").
-fn to_color(color: vt100::Color, default: Color) -> Color {
+fn to_color(color: vt100::Color, default: Color, palette: &[Color; 16]) -> Color {
     let (r, g, b) = match color {
         vt100::Color::Default => return default,
         vt100::Color::Rgb(r, g, b) => (r, g, b),
-        vt100::Color::Idx(i @ 0..16) => ANSI[i as usize],
+        vt100::Color::Idx(i @ 0..16) => return palette[i as usize],
         // 16-231: a 6x6x6 color cube
         vt100::Color::Idx(i @ 16..232) => {
             let level = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
@@ -88,6 +51,10 @@ fn to_color(color: vt100::Color, default: Color) -> Color {
 struct Input {
     bytes: Vec<u8>,
     font_size: f32, // Ctrl+= / Ctrl+- / Ctrl+0 change this
+    // From the config
+    default_font_size: f32,
+    font_step: f32,
+    scroll_lines: i32,
     scroll: i32,    // lines to scroll our own history (+ = up)
     paste: bool,    // Ctrl+Shift+V was pressed
     open_at: Option<(u16, u16)>, // Ctrl+click: open the link in this cell
@@ -203,10 +170,10 @@ impl EventHandler for Input {
                 (false, true) => "\x1bOB",
                 (false, false) => "\x1b[B",
             };
-            self.bytes.extend(arrow.repeat(SCROLL_LINES as usize).as_bytes());
+            self.bytes.extend(arrow.repeat(self.scroll_lines as usize).as_bytes());
         } else {
             // Plain shell: scroll our own history
-            self.scroll += if up { SCROLL_LINES } else { -SCROLL_LINES };
+            self.scroll += if up { self.scroll_lines } else { -self.scroll_lines };
         }
     }
 
@@ -233,12 +200,12 @@ impl EventHandler for Input {
             KeyCode::V if mods.ctrl && mods.shift => return self.paste = true,
             // Font size
             KeyCode::Equal | KeyCode::KpAdd if mods.ctrl => {
-                return self.font_size = (self.font_size + FONT_STEP).min(MAX_FONT_SIZE);
+                return self.font_size = (self.font_size + self.font_step).min(MAX_FONT_SIZE);
             }
             KeyCode::Minus | KeyCode::KpSubtract if mods.ctrl => {
-                return self.font_size = (self.font_size - FONT_STEP).max(MIN_FONT_SIZE);
+                return self.font_size = (self.font_size - self.font_step).max(MIN_FONT_SIZE);
             }
-            KeyCode::Key0 if mods.ctrl => return self.font_size = FONT_SIZE,
+            KeyCode::Key0 if mods.ctrl => return self.font_size = self.default_font_size,
             // Scroll through history
             KeyCode::PageUp if mods.shift => return self.scroll += self.rows as i32,
             KeyCode::PageDown if mods.shift => return self.scroll -= self.rows as i32,
@@ -287,6 +254,7 @@ struct Replies {
     bytes: Vec<u8>,
     synced_since: Option<Instant>,
     cell_px: (u32, u32), // cell (width, height) in pixels, for size queries
+    colors: (Color, Color), // text and background color, for color queries
 }
 
 impl vt100::Callbacks for Replies {
@@ -334,8 +302,8 @@ impl vt100::Callbacks for Replies {
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
         // "what is your text (10) / background (11) color?" (nvim uses this to pick light/dark)
         let color = match params {
-            [b"10", b"?"] => (10, FG),
-            [b"11", b"?"] => (11, BG),
+            [b"10", b"?"] => (10, self.colors.0),
+            [b"11", b"?"] => (11, self.colors.1),
             _ => return,
         };
         let hex = |c: f32| (c * 255.0).round() as u8;
@@ -376,14 +344,14 @@ struct Trail {
 }
 
 impl Trail {
-    fn update(&mut self, target: Rect, cell: Vec2, dt: f32) {
+    fn update(&mut self, target: Rect, cell: Vec2, dt: f32, c: &Config) {
         let goal = corners(target);
         // Small jumps (typing) snap instantly, like kitty's start threshold.
         // So does the very first frame (no previous target yet).
         if target != self.target {
             let first_frame = self.target.w == 0.0;
             let jump = (target.point() - self.target.point()) / cell;
-            if first_frame || jump.x.abs() + jump.y.abs() <= TRAIL_THRESHOLD {
+            if first_frame || !c.cursor_trail || jump.x.abs() + jump.y.abs() <= c.trail_threshold {
                 self.corners = goal;
             }
             self.target = target;
@@ -393,13 +361,13 @@ impl Trail {
         let dir = (center - self.corners.iter().sum::<Vec2>() / 4.0).normalize_or_zero();
         for (corner, goal) in self.corners.iter_mut().zip(goal) {
             let leading = dir.dot((goal - center).normalize_or_zero()) > 0.0;
-            let time = if leading { TRAIL_FAST } else { TRAIL_SLOW };
+            let time = if leading { c.trail_fast } else { c.trail_slow };
             *corner += (goal - *corner) * (1.0 - (-dt / time).exp());
         }
     }
 
-    fn draw(&self, color: Color) {
-        draw_rounded_quad(self.corners, CURSOR_RADIUS, color);
+    fn draw(&self, color: Color, radius: f32) {
+        draw_rounded_quad(self.corners, radius, color);
     }
 }
 
@@ -412,22 +380,22 @@ struct Glow {
 }
 
 impl Glow {
-    fn draw(&mut self, rect: Rect) {
+    fn draw(&mut self, rect: Rect, c: &Config) {
         const LAYERS: usize = 8;
         let now = get_time();
         if rect != self.rect {
             (self.rect, self.still_since) = (rect, now);
         }
-        // 0 -> 1 -> 0 over GLOW_PULSE_TIME, starting once the cursor has been still a moment
+        // 0 -> 1 -> 0 over glow_pulse_time, starting once the cursor has been still a moment
         // (so typing, which moves it constantly, doesn't make it flicker)
-        let t = (((now - self.still_since) as f32 - GLOW_DELAY) / GLOW_PULSE_TIME).clamp(0.0, 1.0);
-        let strength = GLOW_STRENGTH + GLOW_PULSE * (t * std::f32::consts::PI).sin();
+        let t = (((now - self.still_since) as f32 - c.glow_delay) / c.glow_pulse_time).clamp(0.0, 1.0);
+        let strength = c.glow_strength + c.glow_pulse * (t * std::f32::consts::PI).sin();
         // Layers overlap, so the halo is brightest near the cursor and fades outwards
-        let color = Color { a: strength / LAYERS as f32, ..FG };
+        let color = Color { a: strength / LAYERS as f32, ..c.cursor };
         for i in 1..=LAYERS {
-            let grow = GLOW_SPREAD * i as f32 / LAYERS as f32;
+            let grow = c.glow_spread * i as f32 / LAYERS as f32;
             let r = Rect::new(rect.x - grow, rect.y - grow, rect.w + 2.0 * grow, rect.h + 2.0 * grow);
-            draw_rounded_quad(corners(r), CURSOR_RADIUS + grow, color);
+            draw_rounded_quad(corners(r), c.cursor_radius + grow, color);
         }
     }
 }
@@ -577,23 +545,27 @@ struct Metrics {
     cell_width: f32,
     text_height: f32, // the font's ascent + descent (what the cursor covers)
     ascent: f32,
-    line_height: f32, // text_height + LINE_SPACING
+    line_height: f32, // text_height + line spacing
+    line_spacing: f32,
+    letter_spacing: f32,
+    padding: f32,
 }
 
 impl Metrics {
-    fn new(glyphs: &mut Glyphs, font_size: f32) -> Self {
+    fn new(glyphs: &mut Glyphs, font_size: f32, c: &Config) -> Self {
         // Whole pixels from the hinted font, so every cell starts on a pixel boundary
         let (advance, ascent, descent) = glyphs.set_size(font_size);
-        let cell_width = advance + LETTER_SPACING;
+        let (line_spacing, letter_spacing, padding) = (c.line_spacing, c.letter_spacing, c.padding);
+        let cell_width = advance + letter_spacing;
         let text_height = ascent + descent;
-        let line_height = text_height + LINE_SPACING;
-        Metrics { font_size, cell_width, text_height, ascent, line_height }
+        let line_height = text_height + line_spacing;
+        Metrics { font_size, cell_width, text_height, ascent, line_height, line_spacing, letter_spacing, padding }
     }
 
     /// How many rows/cols of text fit in the window.
     fn grid_size(&self) -> (u16, u16) {
-        let rows = ((screen_height() - 2.0 * PAD) / self.line_height) as u16;
-        let cols = ((screen_width() - 2.0 * PAD) / self.cell_width) as u16;
+        let rows = ((screen_height() - 2.0 * self.padding) / self.line_height) as u16;
+        let cols = ((screen_width() - 2.0 * self.padding) / self.cell_width) as u16;
         (rows.max(1), cols.max(1))
     }
 
@@ -607,14 +579,15 @@ impl Metrics {
 
 /// Where the grid is on screen this frame.
 #[derive(Clone, Copy)]
-struct Layout {
+struct Layout<'a> {
+    c: &'a Config,
     m: Metrics,
     origin: Vec2,
     rows: u16,
     cols: u16,
 }
 
-impl Layout {
+impl Layout<'_> {
     /// Left edge of a column, snapped to whole pixels so glyphs stay crisp.
     fn x(&self, col: u16) -> f32 {
         (self.origin.x + col as f32 * self.m.cell_width).round()
@@ -630,30 +603,31 @@ impl Layout {
 /// `row` decides which window edges the backgrounds stretch to; `block_cursor` is the
 /// column whose character is drawn inverted (under a block cursor).
 fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Cell>], y: f32, pass: u8, block_cursor: Option<u16>) {
-    let Metrics { font_size, cell_width, ascent, line_height, .. } = l.m;
-    let baseline = y + (LINE_SPACING / 2.0).round() + ascent;
+    let Metrics { font_size, cell_width, ascent, line_height, line_spacing, letter_spacing, .. } = l.m;
+    let (default_fg, default_bg) = (l.c.foreground, l.c.background);
+    let baseline = y + (line_spacing / 2.0).round() + ascent;
     // Same-style text is collected into a run and shaped together (for ligatures)
     let mut run = Run::default();
     for (col, cell) in cells.iter().enumerate() {
         let col = col as u16;
         let Some(cell) = cell else { continue };
-        let mut fg = to_color(cell.fgcolor(), FG);
-        let mut bg = to_color(cell.bgcolor(), BG);
+        let mut fg = to_color(cell.fgcolor(), default_fg, &l.c.palette);
+        let mut bg = to_color(cell.bgcolor(), default_bg, &l.c.palette);
         if cell.inverse() {
             std::mem::swap(&mut fg, &mut bg);
         }
         if block_cursor == Some(col) {
-            fg = BG;
+            fg = default_bg;
         }
         if cell.dim() {
             fg.a = 0.5;
         }
         let x = l.x(col);
         // Characters sit in the middle of their (letter-spaced) cell
-        let text_x = x + (LETTER_SPACING / 2.0).floor();
+        let text_x = x + (letter_spacing / 2.0).floor();
 
         if pass == 0 {
-            if bg != BG {
+            if bg != default_bg {
                 // Cells on the edge of the grid stretch their background to the
                 // window edge (so e.g. tmux's status bar sits flush at the bottom)
                 let left = if col == 0 { 0.0 } else { x };
@@ -716,10 +690,10 @@ impl Run {
     }
 }
 
-fn window_conf() -> Conf {
+fn window_conf(c: &Config) -> Conf {
     Conf {
         window_title: "myterminal".to_owned(),
-        sample_count: 8, // MSAA: smooth (anti-aliased) edges on the cursor trail
+        sample_count: c.msaa, // MSAA: smooth (anti-aliased) edges on the cursor trail
         platform: macroquad::miniquad::conf::Platform {
             // Native Wayland skips the Xwayland hop (lower input-to-screen latency)
             linux_backend: macroquad::miniquad::conf::LinuxBackend::WaylandWithX11Fallback,
@@ -741,12 +715,14 @@ fn main() {
         // Safety: no other threads exist yet
         unsafe { std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL) };
     }
-    macroquad::Window::from_config(window_conf(), run(only_mesa));
+    let (cfg, mut errors) = config::load();
+    let fonts = config::find_fonts(&cfg, &mut errors);
+    macroquad::Window::from_config(window_conf(&cfg), run(only_mesa, cfg, fonts, errors));
 }
 
-async fn run(only_mesa: bool) {
-    let mut glyphs = Glyphs::new([FONT_PATH, BOLD_FONT_PATH, ITALIC_FONT_PATH, BOLD_ITALIC_FONT_PATH], FALLBACK_FONT_PATHS);
-    let mut m = Metrics::new(&mut glyphs, FONT_SIZE);
+async fn run(only_mesa: bool, mut cfg: Config, fonts: config::Fonts, errors: Vec<String>) {
+    let mut glyphs = Glyphs::new(&fonts, cfg.text_gamma);
+    let mut m = Metrics::new(&mut glyphs, cfg.font_size, &cfg);
     let (mut rows, mut cols) = m.grid_size();
 
     // Spawn the user's shell inside a pseudo-terminal
@@ -776,7 +752,7 @@ async fn run(only_mesa: bool) {
     let term = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
         nz(rows),
         nz(cols),
-        SCROLLBACK,
+        cfg.scrollback,
         Replies::default(),
     )));
     let shell_exited = Arc::new(AtomicBool::new(false));
@@ -804,7 +780,10 @@ async fn run(only_mesa: bool) {
     let input_id = macroquad::input::utils::register_input_subscriber();
     let mut input = Input {
         bytes: vec![],
-        font_size: FONT_SIZE,
+        font_size: cfg.font_size,
+        default_font_size: cfg.font_size,
+        font_step: cfg.font_step,
+        scroll_lines: cfg.scroll_lines,
         scroll: 0,
         paste: false,
         open_at: None,
@@ -827,6 +806,10 @@ async fn run(only_mesa: bool) {
     let mut cells: Vec<Option<vt100::Cell>> = vec![];
     let mut cursor: Option<(u16, u16)> = None;
     let mut cursor_style = vt100::CursorStyle::Default; // block, bar or underline (nvim/zsh change it per mode)
+    // Watching the config file for changes, and showing what's wrong with it
+    let mut config_modified = config::modified();
+    let mut config_checked = Instant::now();
+    let mut errors = (errors, Instant::now());
 
     loop {
         if shell_exited.load(Ordering::Relaxed) {
@@ -873,13 +856,35 @@ async fn run(only_mesa: bool) {
             }
             input.scroll = 0;
 
-            // Font size changed -> new cell sizes (the resize below then reflows the grid)
-            if input.font_size != m.font_size {
-                m = Metrics::new(&mut glyphs, input.font_size);
+            // Config file saved -> apply it
+            let mut reloaded = false;
+            if config_checked.elapsed() >= CONFIG_CHECK {
+                config_checked = Instant::now();
+                let modified = config::modified();
+                if modified != config_modified {
+                    config_modified = modified;
+                    let (new, mut new_errors) = config::load();
+                    if new.fonts_differ(&cfg) {
+                        glyphs = Glyphs::new(&config::find_fonts(&new, &mut new_errors), new.text_gamma);
+                    }
+                    // A new font_size replaces any Ctrl+= / Ctrl+- zoom
+                    if new.font_size != cfg.font_size {
+                        input.font_size = new.font_size;
+                    }
+                    (cfg, errors, reloaded) = (new, (new_errors, Instant::now()), true);
+                }
+            }
+            (input.default_font_size, input.font_step, input.scroll_lines) = (cfg.font_size, cfg.font_step, cfg.scroll_lines);
+            smooth.duration = cfg.scroll_duration;
+
+            // Font size or config changed -> new cell sizes (the resize below then reflows the grid)
+            if input.font_size != m.font_size || reloaded {
+                m = Metrics::new(&mut glyphs, input.font_size, &cfg);
                 trail = Trail::default();
             }
 
             term.callbacks_mut().cell_px = (m.cell_width.round() as u32, m.line_height as u32);
+            term.callbacks_mut().colors = (cfg.foreground, cfg.background);
 
             // Window or font resized -> once the size settles, resize the grid and tell the shell
             let wanted = m.grid_size();
@@ -934,11 +939,11 @@ async fn run(only_mesa: bool) {
         }
 
         // Draw backgrounds first, then text on top (so glyphs aren't clipped by the next cell)
-        clear_background(BG);
-        let Metrics { font_size, cell_width, text_height, line_height, .. } = m;
-        let text_offset = (LINE_SPACING / 2.0).round();
+        clear_background(cfg.background);
+        let Metrics { font_size, cell_width, text_height, line_height, line_spacing, .. } = m;
+        let text_offset = (line_spacing / 2.0).round();
         let origin = m.origin(rows, cols);
-        let layout = Layout { m, origin, rows, cols };
+        let layout = Layout { c: &cfg, m, origin, rows, cols };
         // The cursor hugs the text, not the whole (spaced out) row. Its shape is whatever the
         // app asked for; the trail chases it, so shape changes morph smoothly too.
         use vt100::CursorStyle as Style;
@@ -960,14 +965,16 @@ async fn run(only_mesa: bool) {
             }
         });
         if let Some(rect) = cursor_rect {
-            trail.update(rect, vec2(cell_width, line_height), get_frame_time());
+            trail.update(rect, vec2(cell_width, line_height), get_frame_time(), &cfg);
         }
         for pass in 0..2u8 {
             if let (1, Some(rect)) = (pass, cursor_rect) {
                 // On top of backgrounds, under the text
-                glow.draw(rect);
-                trail.draw(FG);
-                draw_rounded_quad(corners(rect), CURSOR_RADIUS, FG);
+                if cfg.cursor_glow {
+                    glow.draw(rect, &cfg);
+                }
+                trail.draw(cfg.cursor, cfg.cursor_radius);
+                draw_rounded_quad(corners(rect), cfg.cursor_radius, cfg.cursor);
             }
             let row_cells = |row: u16| &cells[row as usize * cols as usize..(row as usize + 1) * cols as usize];
             let inverted = |row: u16| cursor.filter(|&(r, _)| block_cursor && r == row).map(|(_, c)| c);
@@ -994,8 +1001,23 @@ async fn run(only_mesa: bool) {
             }
         }
         if let Some((row, link)) = &hovered {
-            let y = layout.y(*row) + (LINE_SPACING / 2.0).round() + m.ascent + 2.0;
-            draw_line(layout.x(link.start as u16), y, layout.x(link.end as u16), y, 1.0, FG);
+            let y = layout.y(*row) + text_offset + m.ascent + 2.0;
+            draw_line(layout.x(link.start as u16), y, layout.x(link.end as u16), y, 1.0, cfg.foreground);
+        }
+        // Mistakes in the config file: shown in a bar along the bottom for a while
+        let (problems, since) = &errors;
+        if let Some(first) = problems.first().filter(|_| since.elapsed() < ERROR_TIME) {
+            let more = match problems.len() {
+                1 => String::new(),
+                n => format!(" (and {} more)", n - 1),
+            };
+            let text = format!(" mt.conf {first}{more}");
+            let y = screen_height() - line_height;
+            draw_rectangle(0.0, y, screen_width(), line_height, cfg.palette[1]);
+            for (i, ch) in text.chars().enumerate() {
+                let x = (i as f32 * cell_width).round() + (m.letter_spacing / 2.0).floor();
+                glyphs.draw(ch, true, false, x, y + text_offset + m.ascent, cfg.background);
+            }
         }
 
         next_frame().await

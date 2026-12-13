@@ -8,8 +8,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 type Cells = Vec<Option<vt100::Cell>>;
 
-/// How long the slide takes (seconds).
-const DURATION: f32 = 0.15;
 /// A block must be at least this many rows to count as scrolling (not just an edit).
 const MIN_ROWS: usize = 3;
 
@@ -25,6 +23,8 @@ pub struct Animation {
 
 #[derive(Default)]
 pub struct SmoothScroll {
+    /// How long the slide takes (seconds); 0 = no smooth scrolling
+    pub duration: f32,
     prev_hashes: Vec<u64>,
     prev_cells: Cells,
     anim: Option<Animation>,
@@ -35,7 +35,7 @@ impl SmoothScroll {
     pub fn update(&mut self, cells: &[Option<vt100::Cell>], rows: u16, cols: u16) {
         let cols = cols as usize;
         let hashes: Vec<u64> = cells.chunks(cols).map(row_hash).collect();
-        if hashes.len() == self.prev_hashes.len() && hashes != self.prev_hashes {
+        if self.duration > 0.0 && hashes.len() == self.prev_hashes.len() && hashes != self.prev_hashes {
             if let Some((k, a, b)) = detect(&self.prev_hashes, &hashes) {
                 self.start(k, a, b, rows, cols);
             }
@@ -46,8 +46,8 @@ impl SmoothScroll {
 
     /// The running animation and how far (in rows) to shift its region right now.
     pub fn current(&mut self) -> Option<(&Animation, f32)> {
-        let t = (get_time() - self.anim.as_ref()?.start) as f32 / DURATION;
-        if t >= 1.0 {
+        let t = (get_time() - self.anim.as_ref()?.start) as f32 / self.duration;
+        if !(t < 1.0) {
             self.anim = None;
             return None;
         }

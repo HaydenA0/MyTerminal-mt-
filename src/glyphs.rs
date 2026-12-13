@@ -3,6 +3,7 @@
 //! shaping (rustybuzz) for ligatures. Glyphs are drawn from our own texture atlas at
 //! exact pixel positions, with no filtering.
 
+use crate::config::{FontFile, Fonts};
 use freetype::face::LoadFlag;
 use freetype::{Face, Library, RenderMode};
 use macroquad::prelude::*;
@@ -11,10 +12,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 const ATLAS_SIZE: u16 = 2048;
-
-/// Light text on a dark background looks thinner than it should with plain alpha
-/// blending. Raising glyph coverage to 1/TEXT_GAMMA thickens it a little (1.0 = off).
-const TEXT_GAMMA: f32 = 1.25;
 
 /// Shaped runs are cached by their text; start over past this many (rows rarely change,
 /// so this is plenty).
@@ -40,13 +37,16 @@ struct Shaped {
 pub struct Glyphs {
     _library: Library,
     styles: Vec<Face>, // regular, bold, italic, bold italic
-    style_bytes: Vec<Mmap>, // the same font files, for the shaper
+    style_bytes: Vec<(Mmap, u32)>, // the same font files (and font index), for the shaper
     fallbacks: Vec<Face>, // for characters the main font doesn't have (icons, symbols...)
     fallback_for: HashMap<char, Option<usize>>,
     cache: HashMap<(usize, u32, u32), Glyph>, // (face, glyph id, pixel size)
     shaped: HashMap<(usize, String), Rc<[Shaped]>>,
     size: u32,
     advance: f32, // the font's own (hinted) character width at this size
+    /// Light text on a dark background looks thinner than it should with plain alpha
+    /// blending. Raising glyph coverage to 1/gamma thickens it a little (1.0 = off).
+    gamma: f32,
 
     atlas: Texture2D,
     // Shelf packing: glyphs are placed left to right in rows ("shelves")
@@ -55,22 +55,24 @@ pub struct Glyphs {
 }
 
 impl Glyphs {
-    /// `styles`: regular, bold, italic, bold italic. Missing fallback files are skipped.
-    pub fn new(styles: [&str; 4], fallbacks: &[&str]) -> Self {
+    /// Fallback fonts that can't be opened are skipped.
+    pub fn new(fonts: &Fonts, gamma: f32) -> Self {
         let library = Library::init().expect("FreeType init failed");
         // Font files are mapped, not read: they're ~10MB each, and only the parts in use
         // (a few glyphs and tables) ever get loaded into memory. FreeType maps them too.
-        let open = |path: &str| -> Result<(Face, Mmap), String> {
-            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let open = |font: &FontFile| -> Result<(Face, (Mmap, u32)), String> {
+            let file = std::fs::File::open(&font.path).map_err(|e| e.to_string())?;
             // Safety: font files aren't modified while we run (if one were, we'd just draw garbage)
             let bytes = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
-            Ok((library.new_face(path, 0).map_err(|e| e.to_string())?, bytes))
+            let face = library.new_face(&font.path, font.index).map_err(|e| e.to_string())?;
+            Ok((face, (bytes, font.index as u32)))
         };
-        let (styles, style_bytes) = styles
+        let (styles, style_bytes) = fonts
+            .styles
             .iter()
-            .map(|path| open(path).unwrap_or_else(|e| panic!("can't read font {path}: {e}")))
+            .map(|font| open(font).unwrap_or_else(|e| panic!("can't read font {}: {e}", font.path)))
             .unzip();
-        let fallbacks = fallbacks.iter().filter_map(|path| library.new_face(path, 0).ok()).collect();
+        let fallbacks = fonts.fallbacks.iter().filter_map(|font| library.new_face(&font.path, font.index).ok()).collect();
         let atlas = Texture2D::from_rgba8(ATLAS_SIZE, ATLAS_SIZE, &vec![0; ATLAS_SIZE as usize * ATLAS_SIZE as usize * 4]);
         atlas.set_filter(FilterMode::Nearest);
         Glyphs {
@@ -83,6 +85,7 @@ impl Glyphs {
             shaped: HashMap::new(),
             size: 0,
             advance: 0.0,
+            gamma,
             atlas,
             pen: (0, 0),
             shelf_height: 0,
@@ -173,7 +176,8 @@ impl Glyphs {
         if let Some(shaped) = self.shaped.get(&(face, text.clone())) {
             return shaped.clone();
         }
-        let shaped: Rc<[Shaped]> = match rustybuzz::Face::from_slice(&self.style_bytes[face], 0) {
+        let (bytes, index) = &self.style_bytes[face];
+        let shaped: Rc<[Shaped]> = match rustybuzz::Face::from_slice(bytes, *index) {
             Some(rb) => {
                 let mut buffer = rustybuzz::UnicodeBuffer::new();
                 buffer.push_str(&text);
@@ -223,6 +227,7 @@ impl Glyphs {
         if let Some(g) = self.cache.get(&key) {
             return Some(*g);
         }
+        let gamma = self.gamma;
         let ft = self.face(face);
         // TARGET_LIGHT = "slight" hinting: snaps vertically only, keeps letter shapes
         ft.load_glyph(glyph, LoadFlag::TARGET_LIGHT).ok()?;
@@ -238,7 +243,7 @@ impl Glyphs {
         for row in 0..h as usize {
             for col in 0..w as usize {
                 let coverage = buffer[row * pitch + col] as f32 / 255.0;
-                let alpha = (coverage.powf(1.0 / TEXT_GAMMA) * 255.0).round() as u8;
+                let alpha = (coverage.powf(1.0 / gamma) * 255.0).round() as u8;
                 rgba.extend([255, 255, 255, alpha]);
             }
         }
