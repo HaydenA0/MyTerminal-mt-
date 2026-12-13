@@ -5,6 +5,7 @@
 
 use crate::config::{FontFile, Fonts};
 use freetype::face::LoadFlag;
+use freetype::bitmap::PixelMode;
 use freetype::{Face, Library, RenderMode};
 use macroquad::prelude::*;
 use memmap2::Mmap;
@@ -234,15 +235,25 @@ impl Glyphs {
         let slot = ft.glyph();
         slot.render_glyph(RenderMode::Light).ok()?;
         let bitmap = slot.bitmap();
+        // Grey (outlines) and 1-bit (bitmap fonts) are understood; skip anything else (color emoji)
+        if !matches!(bitmap.pixel_mode().ok()?, PixelMode::Gray | PixelMode::Mono) {
+            return None;
+        }
         let (w, h) = (bitmap.width() as u16, bitmap.rows() as u16);
         let (left, top) = (slot.bitmap_left() as f32, slot.bitmap_top() as f32);
 
         // Coverage -> white pixels with that alpha (the draw color tints them)
         let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
         let (pitch, buffer) = (bitmap.pitch().unsigned_abs() as usize, bitmap.buffer());
+        let mono = bitmap.pixel_mode().ok() == Some(PixelMode::Mono);
         for row in 0..h as usize {
             for col in 0..w as usize {
-                let coverage = buffer[row * pitch + col] as f32 / 255.0;
+                let coverage = if mono {
+                    // Bitmap fonts (like Terminess at its designed sizes) come as 1 bit per pixel
+                    (buffer[row * pitch + col / 8] >> (7 - col % 8) & 1) as f32
+                } else {
+                    buffer[row * pitch + col] as f32 / 255.0
+                };
                 let alpha = (coverage.powf(1.0 / gamma) * 255.0).round() as u8;
                 rgba.extend([255, 255, 255, alpha]);
             }
