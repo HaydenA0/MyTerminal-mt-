@@ -729,8 +729,22 @@ fn window_conf() -> Conf {
     }
 }
 
-#[macroquad::main(window_conf)]
-async fn main() {
+/// Mesa's entry in glvnd's list of EGL drivers.
+const MESA_EGL: &str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+
+fn main() {
+    // glvnd loads every EGL driver it knows, NVIDIA's first. On a laptop with an NVIDIA
+    // GPU we still end up drawing with Mesa (the GPU sway runs on), but NVIDIA's libraries
+    // (~100MB) stay loaded for nothing. Ask for Mesa only, unless the user chose a driver.
+    let only_mesa = std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none() && std::path::Path::new(MESA_EGL).exists();
+    if only_mesa {
+        // Safety: no other threads exist yet
+        unsafe { std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL) };
+    }
+    macroquad::Window::from_config(window_conf(), run(only_mesa));
+}
+
+async fn run(only_mesa: bool) {
     let mut glyphs = Glyphs::new([FONT_PATH, BOLD_FONT_PATH, ITALIC_FONT_PATH, BOLD_ITALIC_FONT_PATH], FALLBACK_FONT_PATHS);
     let mut m = Metrics::new(&mut glyphs, FONT_SIZE);
     let (mut rows, mut cols) = m.grid_size();
@@ -747,6 +761,11 @@ async fn main() {
     // the shell thinks it's already inside tmux (and e.g. skips auto-attaching)
     cmd.env_remove("TMUX");
     cmd.env_remove("TMUX_PANE");
+    // That driver choice was only for us: programs run from the shell (games, prime-run...)
+    // should see every driver
+    if only_mesa {
+        cmd.env_remove("__EGL_VENDOR_LIBRARY_FILENAMES");
+    }
     let _child = pty.slave.spawn_command(cmd).unwrap();
     drop(pty.slave); // so reads hit EOF when the shell exits
     let mut reader = pty.master.try_clone_reader().unwrap();
