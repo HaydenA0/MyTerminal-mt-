@@ -6,6 +6,7 @@
 use freetype::face::LoadFlag;
 use freetype::{Face, Library, RenderMode};
 use macroquad::prelude::*;
+use memmap2::Mmap;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -39,7 +40,7 @@ struct Shaped {
 pub struct Glyphs {
     _library: Library,
     styles: Vec<Face>, // regular, bold, italic, bold italic
-    style_bytes: Vec<Rc<Vec<u8>>>, // the same font files, for the shaper
+    style_bytes: Vec<Mmap>, // the same font files, for the shaper
     fallbacks: Vec<Face>, // for characters the main font doesn't have (icons, symbols...)
     fallback_for: HashMap<char, Option<usize>>,
     cache: HashMap<(usize, u32, u32), Glyph>, // (face, glyph id, pixel size)
@@ -57,11 +58,18 @@ impl Glyphs {
     /// `styles`: regular, bold, italic, bold italic. Missing fallback files are skipped.
     pub fn new(styles: [&str; 4], fallbacks: &[&str]) -> Self {
         let library = Library::init().expect("FreeType init failed");
-        let style_bytes: Vec<_> = styles
+        // Font files are mapped, not read: they're ~10MB each, and only the parts in use
+        // (a few glyphs and tables) ever get loaded into memory. FreeType maps them too.
+        let open = |path: &str| -> Result<(Face, Mmap), String> {
+            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            // Safety: font files aren't modified while we run (if one were, we'd just draw garbage)
+            let bytes = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
+            Ok((library.new_face(path, 0).map_err(|e| e.to_string())?, bytes))
+        };
+        let (styles, style_bytes) = styles
             .iter()
-            .map(|path| Rc::new(std::fs::read(path).unwrap_or_else(|e| panic!("can't read font {path}: {e}"))))
-            .collect();
-        let styles = style_bytes.iter().map(|bytes| library.new_memory_face(bytes.clone(), 0).unwrap()).collect();
+            .map(|path| open(path).unwrap_or_else(|e| panic!("can't read font {path}: {e}")))
+            .unzip();
         let fallbacks = fallbacks.iter().filter_map(|path| library.new_face(path, 0).ok()).collect();
         let atlas = Texture2D::from_rgba8(ATLAS_SIZE, ATLAS_SIZE, &vec![0; ATLAS_SIZE as usize * ATLAS_SIZE as usize * 4]);
         atlas.set_filter(FilterMode::Nearest);
