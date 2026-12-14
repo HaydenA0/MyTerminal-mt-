@@ -706,7 +706,31 @@ fn window_conf(c: &Config) -> Conf {
 /// Mesa's entry in glvnd's list of EGL drivers.
 const MESA_EGL: &str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
 
+/// Where crashes are written down: $XDG_STATE_HOME/mt/crash.log (~/.local/state/mt).
+/// mt is usually started from a launcher, where nothing would show what went wrong.
+fn log_crashes() {
+    let dir = match std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => match std::env::var_os("HOME") {
+            Some(home) => std::path::PathBuf::from(home).join(".local/state"),
+            None => return,
+        },
+    };
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        let log = dir.join("mt");
+        let _ = std::fs::create_dir_all(&log);
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+        let report = format!("--- crash at unix time {time}\n{info}\n{}\n", std::backtrace::Backtrace::force_capture());
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log.join("crash.log")) {
+            let _ = file.write_all(report.as_bytes());
+        }
+    }));
+}
+
 fn main() {
+    log_crashes();
     // glvnd loads every EGL driver it knows, NVIDIA's first. On a laptop with an NVIDIA
     // GPU we still end up drawing with Mesa (the GPU sway runs on), but NVIDIA's libraries
     // (~100MB) stay loaded for nothing. Ask for Mesa only, unless the user chose a driver.
