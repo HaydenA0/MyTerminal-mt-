@@ -363,9 +363,10 @@ fn ctrl_down() -> bool {
 }
 
 /// A row's characters, one per cell (' ' for empty ones), for finding links.
+/// Empty for a row that isn't on screen.
 fn row_text(cells: &[Option<vt100::Cell>], row: u16, cols: u16) -> Vec<char> {
-    cells[row as usize * cols as usize..(row as usize + 1) * cols as usize]
-        .iter()
+    let Some(row) = cells.get(row as usize * cols as usize..(row as usize + 1) * cols as usize) else { return vec![] };
+    row.iter()
         .map(|cell| cell.as_ref().and_then(|c| c.contents().chars().next()).unwrap_or(' '))
         .collect()
 }
@@ -979,6 +980,8 @@ async fn run(only_mesa: bool, mut cfg: Config, fonts: config::Fonts, errors: Vec
                 cursor_style = screen.cursor_style();
                 smooth.update(&cells, rows, cols);
             }
+            // The grid may have just changed size: mouse positions are worked out from this
+            (input.metrics, input.rows, input.cols) = (m, rows, cols);
         }
 
         // Ctrl+click: open the URL/path under the mouse
