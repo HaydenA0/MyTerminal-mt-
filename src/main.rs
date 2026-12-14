@@ -71,6 +71,14 @@ struct Input {
     // Mouse state
     held: Option<u8>,     // button currently held down
     last_cell: (u16, u16), // only report motion when the mouse moves to another cell
+
+    // miniquad (0.4.11) listens to the keyboard and mouse once more every time sway
+    // re-announces the input devices (a keyboard plugged in, waking from sleep...), after
+    // which every event arrives twice. A real second press always comes after a release,
+    // so a press of something that's already down is one of those copies.
+    keys_down: Vec<KeyCode>,
+    skip_char: bool,       // the character that comes with a copied key press
+    held_button: Option<MouseButton>,
 }
 
 impl Input {
@@ -112,6 +120,9 @@ impl EventHandler for Input {
     fn draw(&mut self) {}
 
     fn mouse_button_down_event(&mut self, button: MouseButton, x: f32, y: f32) {
+        if self.held_button.replace(button) == Some(button) {
+            return; // a copy (see keys_down)
+        }
         // Ctrl+click opens links instead of going to the program
         if button == MouseButton::Left && ctrl_down() {
             self.open_at = Some(self.cell_at(x, y));
@@ -131,7 +142,11 @@ impl EventHandler for Input {
         self.report_mouse(code, self.last_cell, false);
     }
 
-    fn mouse_button_up_event(&mut self, _button: MouseButton, x: f32, y: f32) {
+    fn mouse_button_up_event(&mut self, button: MouseButton, x: f32, y: f32) {
+        if self.held_button != Some(button) {
+            return; // a copy (see keys_down), or a button we never saw go down
+        }
+        self.held_button = None;
         let Some(code) = self.held.take() else { return };
         // X10 mode ("Press") only reports presses
         if !matches!(self.mouse_mode, vt100::MouseProtocolMode::None | vt100::MouseProtocolMode::Press) {
@@ -178,6 +193,9 @@ impl EventHandler for Input {
     }
 
     fn char_event(&mut self, c: char, mods: KeyMods, _repeat: bool) {
+        if std::mem::take(&mut self.skip_char) {
+            return;
+        }
         // Ctrl combos are handled in key_down_event
         if mods.ctrl || c.is_control() {
             return;
@@ -187,7 +205,25 @@ impl EventHandler for Input {
         self.bytes.extend(seq.as_bytes());
     }
 
-    fn key_down_event(&mut self, key: KeyCode, mods: KeyMods, _repeat: bool) {
+    fn key_up_event(&mut self, key: KeyCode, _mods: KeyMods) {
+        self.keys_down.retain(|&k| k != key);
+    }
+
+    // Focus moved away: keys released elsewhere never send their release to us
+    fn window_minimized_event(&mut self) {
+        self.keys_down.clear();
+        self.held_button = None;
+    }
+
+    fn key_down_event(&mut self, key: KeyCode, mods: KeyMods, repeat: bool) {
+        if !repeat {
+            if self.keys_down.contains(&key) {
+                self.skip_char = true; // a copy (see keys_down)
+                return;
+            }
+            self.keys_down.push(key);
+        }
+        self.skip_char = false;
         // xterm modifier code for special keys: 1 + shift + 2*alt + 4*ctrl
         let m = 1 + mods.shift as u8 + 2 * mods.alt as u8 + 4 * mods.ctrl as u8;
         let special = |c: char| match (m, self.app_cursor) {
@@ -819,6 +855,9 @@ async fn run(only_mesa: bool, mut cfg: Config, fonts: config::Fonts, errors: Vec
         rows,
         cols,
         held: None,
+        keys_down: vec![],
+        skip_char: false,
+        held_button: None,
         last_cell: (0, 0),
     };
     let mut trail = Trail::default();
@@ -1045,5 +1084,57 @@ async fn run(only_mesa: bool, mut cfg: Config, fonts: config::Fonts, errors: Vec
         }
 
         next_frame().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input() -> Input {
+        let metrics = Metrics { font_size: 20.0, cell_width: 10.0, text_height: 20.0, ascent: 15.0, line_height: 20.0, line_spacing: 0.0, letter_spacing: 0.0, padding: 0.0 };
+        Input {
+            bytes: vec![], font_size: 20.0, default_font_size: 20.0, font_step: 2.0, scroll_lines: 3, scroll: 0, paste: false, open_at: None,
+            app_cursor: false, alt_screen: false, mouse_mode: Default::default(), mouse_encoding: Default::default(), metrics, rows: 10, cols: 10,
+            held: None, last_cell: (0, 0), keys_down: vec![], skip_char: false, held_button: None,
+        }
+    }
+
+    /// What a key press looks like from miniquad, `copies` times over (once per keyboard
+    /// listener it has), then the release.
+    fn press(input: &mut Input, key: KeyCode, c: Option<char>, copies: usize) {
+        let mods = KeyMods::default();
+        for _ in 0..copies {
+            input.key_down_event(key, mods, false);
+            if let Some(c) = c {
+                input.char_event(c, mods, false);
+            }
+        }
+        for _ in 0..copies {
+            input.key_up_event(key, mods);
+        }
+    }
+
+    #[test]
+    fn copied_key_events_are_dropped() {
+        let mut i = input();
+        press(&mut i, KeyCode::A, Some('a'), 2);
+        press(&mut i, KeyCode::A, Some('a'), 2); // pressing the same key again still works
+        press(&mut i, KeyCode::Up, None, 3); // no character: mustn't swallow the next one
+        press(&mut i, KeyCode::B, Some('b'), 1);
+        assert_eq!(String::from_utf8(i.bytes).unwrap(), "aa\x1b[Ab");
+    }
+
+    #[test]
+    fn held_keys_still_repeat() {
+        let mut i = input();
+        let mods = KeyMods::default();
+        i.key_down_event(KeyCode::X, mods, false);
+        i.char_event('x', mods, false);
+        for _ in 0..2 {
+            i.key_down_event(KeyCode::X, mods, true);
+            i.char_event('x', mods, true);
+        }
+        assert_eq!(String::from_utf8(i.bytes).unwrap(), "xxx");
     }
 }
