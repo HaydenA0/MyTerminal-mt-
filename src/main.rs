@@ -79,6 +79,13 @@ struct Input {
     keys_down: Vec<KeyCode>,
     skip_char: bool,       // the character that comes with a copied key press
     held_button: Option<MouseButton>,
+    // Wheel events carry nothing to tell copies apart, but motion does: each copy of a
+    // movement has the same position, and real movements never repeat one. So the number
+    // of identical positions in a row is how many copies each pointer event comes in.
+    last_motion: (f32, f32),
+    motion_repeats: u32,
+    pointer_copies: u32,
+    wheel_events: u32,
 }
 
 impl Input {
@@ -111,6 +118,18 @@ impl Input {
                 }
                 _ => self.bytes.push((32 + n).min(255) as u8),
             }
+        }
+    }
+}
+
+impl Input {
+    /// See last_motion.
+    fn count_pointer_copies(&mut self, x: f32, y: f32) {
+        if (x, y) == self.last_motion {
+            self.motion_repeats += 1;
+        } else {
+            self.pointer_copies = self.motion_repeats.max(1);
+            (self.last_motion, self.motion_repeats) = ((x, y), 1);
         }
     }
 }
@@ -155,6 +174,7 @@ impl EventHandler for Input {
     }
 
     fn mouse_motion_event(&mut self, x: f32, y: f32) {
+        self.count_pointer_copies(x, y);
         let cell = self.cell_at(x, y);
         if cell == self.last_cell {
             return;
@@ -170,6 +190,11 @@ impl EventHandler for Input {
 
     fn mouse_wheel_event(&mut self, _x: f32, y: f32) {
         if y == 0.0 {
+            return;
+        }
+        // Act on the first of each group of copies (see last_motion)
+        self.wheel_events += 1;
+        if (self.wheel_events - 1) % self.pointer_copies != 0 {
             return;
         }
         let up = y > 0.0;
@@ -859,6 +884,10 @@ async fn run(only_mesa: bool, mut cfg: Config, fonts: config::Fonts, errors: Vec
         keys_down: vec![],
         skip_char: false,
         held_button: None,
+        last_motion: (f32::NAN, f32::NAN),
+        motion_repeats: 1,
+        pointer_copies: 1,
+        wheel_events: 0,
         last_cell: (0, 0),
     };
     let mut trail = Trail::default();
@@ -1100,6 +1129,7 @@ mod tests {
             bytes: vec![], font_size: 20.0, default_font_size: 20.0, font_step: 2.0, scroll_lines: 3, scroll: 0, paste: false, open_at: None,
             app_cursor: false, alt_screen: false, mouse_mode: Default::default(), mouse_encoding: Default::default(), metrics, rows: 10, cols: 10,
             held: None, last_cell: (0, 0), keys_down: vec![], skip_char: false, held_button: None,
+            last_motion: (f32::NAN, f32::NAN), motion_repeats: 1, pointer_copies: 1, wheel_events: 0,
         }
     }
 
@@ -1126,6 +1156,30 @@ mod tests {
         press(&mut i, KeyCode::Up, None, 3); // no character: mustn't swallow the next one
         press(&mut i, KeyCode::B, Some('b'), 1);
         assert_eq!(String::from_utf8(i.bytes).unwrap(), "aa\x1b[Ab");
+    }
+
+    /// Mouse moves and then wheel notches, each event arriving `copies` times.
+    fn scroll(copies: u32) -> i32 {
+        let mut i = input();
+        for pos in [(1.0, 1.0), (2.0, 1.0), (3.0, 2.0)] {
+            for _ in 0..copies {
+                i.count_pointer_copies(pos.0, pos.1);
+            }
+        }
+        for _ in 0..4 {
+            for _ in 0..copies {
+                i.mouse_wheel_event(0.0, 1.0);
+            }
+        }
+        i.scroll
+    }
+
+    #[test]
+    fn copied_wheel_events_are_dropped() {
+        // 4 notches, 3 lines each, however many copies there are
+        assert_eq!(scroll(1), 12);
+        assert_eq!(scroll(2), 12);
+        assert_eq!(scroll(3), 12);
     }
 
     #[test]
