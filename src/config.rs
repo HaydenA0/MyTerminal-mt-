@@ -28,6 +28,10 @@ pub struct Config {
     pub background: Color,
     pub cursor: Color,
     pub palette: [Color; 16],
+    // Background image
+    pub background_image: String, // a path, or empty for none
+    pub background_image_opacity: f32,
+    pub background_image_blur: f32,
     // Scrolling
     pub scrollback: usize,
     pub scroll_lines: i32,
@@ -71,6 +75,9 @@ impl Default for Config {
             background: Color::from_hex(0x181818),
             cursor: Color::from_hex(0xe4e4e4),
             palette: palette.map(Color::from_hex),
+            background_image: String::new(),
+            background_image_opacity: 0.3,
+            background_image_blur: 0.0,
             scrollback: 10_000,
             scroll_lines: 3,
             scroll_duration: 0.15,
@@ -157,6 +164,9 @@ impl Config {
             "foreground" => self.foreground = color()?,
             "background" => self.background = color()?,
             "cursor" => self.cursor = color()?,
+            "background_image" => self.background_image = expand_home(value),
+            "background_image_opacity" => self.background_image_opacity = num(0.0, 1.0)?,
+            "background_image_blur" => self.background_image_blur = num(0.0, 100.0)?,
             "scrollback" => self.scrollback = num(0.0, 1_000_000.0)? as usize,
             "scroll_lines" => self.scroll_lines = num(1.0, 50.0)? as i32,
             "scroll_duration" => self.scroll_duration = num(0.0, 2.0)?,
@@ -184,6 +194,14 @@ impl Config {
     pub fn fonts_differ(&self, other: &Config) -> bool {
         (&self.font, &self.font_weight, &self.bold_weight, &self.fallback_fonts, self.text_gamma)
             != (&other.font, &other.font_weight, &other.bold_weight, &other.fallback_fonts, other.text_gamma)
+    }
+}
+
+/// `~/x` -> `$HOME/x`.
+fn expand_home(path: &str) -> String {
+    match (path.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => path.to_string(),
     }
 }
 

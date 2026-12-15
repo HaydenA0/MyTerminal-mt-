@@ -48,6 +48,14 @@ The defaults are **Iosevka Term** (Medium, ExtraBold), with Iosevka Nerd Font Mo
 Sans Symbols, Noto Sans Mono and DejaVu Sans for icons and symbols. Bitmap fonts like
 Terminess are drawn from their hand-made pixels at the sizes they come in.
 
+A picture can go behind the text, faded into the background color and optionally blurred:
+
+```
+background_image = ~/Pictures/wall.jpg
+background_image_opacity = 0.3
+background_image_blur = 8
+```
+
 ## Keys
 
 | Key | Action |

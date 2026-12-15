@@ -1,3 +1,4 @@
+mod background;
 mod config;
 mod glyphs;
 mod links;
@@ -903,6 +904,7 @@ async fn run(only_mesa: bool, mut cfg: Config, fonts: config::Fonts, errors: Vec
     let mut config_modified = config::modified();
     let mut config_checked = Instant::now();
     let mut errors = (errors, Instant::now());
+    let mut background = background::Background::default();
 
     loop {
         if shell_exited.load(Ordering::Relaxed) {
@@ -1034,7 +1036,11 @@ async fn run(only_mesa: bool, mut cfg: Config, fonts: config::Fonts, errors: Vec
         }
 
         // Draw backgrounds first, then text on top (so glyphs aren't clipped by the next cell)
+        if let Some(e) = background.update(&cfg.background_image, cfg.background_image_blur) {
+            errors = (vec![e], Instant::now());
+        }
         clear_background(cfg.background);
+        background.draw(cfg.background_image_opacity);
         let Metrics { font_size, cell_width, text_height, line_height, line_spacing, .. } = m;
         let text_offset = (line_spacing / 2.0).round();
         let origin = m.origin(rows, cols);
