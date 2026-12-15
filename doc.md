@@ -45,7 +45,9 @@ bold_weight = bold
 ```
 
 The defaults are **Iosevka Term** (Medium, ExtraBold), with Iosevka Nerd Font Mono, Noto
-Sans Symbols, Noto Sans Mono and DejaVu Sans for icons and symbols. Bitmap fonts like
+Sans Symbols, Noto Sans Mono and DejaVu Sans for icons and symbols, Noto Sans CJK for
+Chinese and Japanese, and Noto Color Emoji for emoji (in color, joined ones like 👨‍💻 and
+🏳️‍🌈 included). Bitmap fonts like
 Terminess are drawn from their hand-made pixels at the sizes they come in.
 
 A picture can go behind the text, faded into the background color and optionally blurred:

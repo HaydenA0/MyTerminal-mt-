@@ -35,6 +35,7 @@ struct Shaped {
     glyph: u32,
     char_index: usize,
     x_offset: f32,
+    x_advance: f32,
 }
 
 pub struct Glyphs {
@@ -133,6 +134,32 @@ impl Glyphs {
         self.draw_glyph(face, glyph, x, baseline, color);
     }
 
+    /// Draw a character made of several code points (an accent typed separately, an
+    /// emoji variant, 👨‍💻 = 👨 + joiner + 💻...), centered in its cells, `width` wide.
+    pub fn draw_cluster(&mut self, text: &str, bold: bool, italic: bool, x: f32, width: f32, baseline: f32, color: Color) {
+        let Some(first) = text.chars().next() else { return };
+        // A joiner or U+FE0F asks for the emoji (color) version
+        let emoji = text.contains(['\u{200d}', '\u{fe0f}']);
+        let face = self.face_for(first, emoji, bold, italic);
+        let shaped = self.shape(face, text.to_string());
+        if let [single] = &shaped[..] {
+            // One glyph (a joined emoji): center what's drawn
+            if let Some(g) = self.rasterize(face, single.glyph) {
+                let x = x + ((width - g.uv.w) / 2.0).round() - g.left;
+                self.draw_glyph(face, single.glyph, x, baseline, color);
+            }
+            return;
+        }
+        // Several (a letter and its accents): lay them out with the font's spacing, centered
+        let size = self.size as f32;
+        let total: f32 = shaped.iter().map(|s| s.x_advance * size).sum();
+        let mut pen = x + ((width - total) / 2.0).round();
+        for s in shaped.iter() {
+            self.draw_glyph(face, s.glyph, pen + (s.x_offset * size).round(), baseline, color);
+            pen += (s.x_advance * size).round();
+        }
+    }
+
     /// Which face draws `c`: the style's own, or a fallback. Emoji come from a color font
     /// when there is one, but only those shown as pictures by default (🚀, not ▶) or
     /// when asked for (`emoji`).
@@ -217,6 +244,7 @@ impl Glyphs {
                         glyph: info.glyph_id,
                         char_index: starts.partition_point(|&start| start <= info.cluster as usize) - 1,
                         x_offset: pos.x_offset as f32 / em,
+                        x_advance: pos.x_advance as f32 / em,
                     })
                     .collect()
             }
@@ -228,6 +256,7 @@ impl Glyphs {
                     glyph: self.face(face).get_char_index(c as usize).unwrap_or(0),
                     char_index: i,
                     x_offset: 0.0,
+                    x_advance: 0.5,
                 })
                 .collect(),
         };

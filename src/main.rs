@@ -671,6 +671,7 @@ fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Ce
     let baseline = y + (line_spacing / 2.0).round() + ascent;
     // Same-style text is collected into a run and shaped together (for ligatures)
     let mut run = Run::default();
+    let mut joined_until = 0; // cells already drawn as part of a joined emoji
     for (col, cell) in cells.iter().enumerate() {
         let col = col as u16;
         let Some(cell) = cell else { continue };
@@ -705,10 +706,31 @@ fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Ce
         if cell.underline() {
             draw_line(x, baseline + 2.0, x + cell_width, baseline + 2.0, 1.0, fg);
         }
+        if (col as usize) < joined_until {
+            continue;
+        }
         let span = |cell: &vt100::Cell| if cell.is_wide() { 2 } else { 1 };
         // Where the drawable width of cells from `col` up to `end` starts, and how wide it is
         let width = |end: u16| l.x(end) - x - letter_spacing;
         let contents = cell.contents();
+        // Some emoji are spread over several cells, and drawn as one picture over all of
+        // them: 👨‍ + 💻 = 👨‍💻 (a joiner), 👍 + 🏽 = 👍🏽 (a skin tone), 🇯 + 🇵 = 🇯🇵 (a flag)
+        let mut text = contents.to_string();
+        let mut end = col + span(cell);
+        while let Some(Some(next)) = cells.get(end as usize) {
+            if !joins(&text, next.contents()) {
+                break;
+            }
+            text.push_str(next.contents());
+            end += span(next);
+        }
+        if text.chars().nth(1).is_some() {
+            // Several code points in one character (also an accent, an emoji variant...)
+            joined_until = end as usize;
+            run.flush(glyphs, baseline);
+            glyphs.draw_cluster(&text, cell.bold(), cell.italic(), text_x, width(end), baseline, fg);
+            continue;
+        }
         let Some(ch) = contents.chars().next() else {
             run.flush(glyphs, baseline);
             continue;
@@ -734,6 +756,16 @@ fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Ce
         run.colors.push(fg);
     }
     run.flush(glyphs, baseline);
+}
+
+/// Whether the next cell's `next` continues the emoji in `text` (see draw_row).
+fn joins(text: &str, next: &str) -> bool {
+    let regional = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let Some(first) = next.chars().next() else { return false };
+    text.ends_with('\u{200d}')
+        || ('\u{1F3FB}'..='\u{1F3FF}').contains(&first) // skin tones
+        // flags are pairs of regional indicator letters
+        || (regional(first) && text.chars().filter(|&c| regional(c)).count() % 2 == 1)
 }
 
 /// Consecutive same-style characters on a row, waiting to be shaped and drawn.
@@ -1193,6 +1225,17 @@ mod tests {
         assert_eq!(scroll(1), 12);
         assert_eq!(scroll(2), 12);
         assert_eq!(scroll(3), 12);
+    }
+
+    #[test]
+    fn emoji_spread_over_cells_join() {
+        assert!(joins("👨\u{200d}", "💻"));
+        assert!(joins("👍", "🏽"));
+        assert!(joins("🇯", "🇵"));
+        assert!(!joins("🇯🇵", "🇫")); // the next flag starts a new one
+        assert!(!joins("🚀", "🚀"));
+        assert!(!joins("a", "b"));
+        assert!(!joins("👨\u{200d}", ""));
     }
 
     #[test]
