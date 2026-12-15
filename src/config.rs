@@ -62,7 +62,7 @@ impl Default for Config {
             font: "Iosevka Term".into(),
             font_weight: "medium".into(),
             bold_weight: "extrabold".into(),
-            fallback_fonts: ["Iosevka Nerd Font Mono", "Noto Sans Symbols 2", "Noto Sans Symbols", "Noto Sans Mono", "DejaVu Sans"]
+            fallback_fonts: ["Iosevka Nerd Font Mono", "Noto Sans Symbols 2", "Noto Sans Symbols", "Noto Sans Mono", "DejaVu Sans", "Noto Sans CJK JP", "Noto Color Emoji"]
                 .map(String::from)
                 .to_vec(),
             font_size: 20.0,

@@ -705,7 +705,11 @@ fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Ce
         if cell.underline() {
             draw_line(x, baseline + 2.0, x + cell_width, baseline + 2.0, 1.0, fg);
         }
-        let Some(ch) = cell.contents().chars().next() else {
+        let span = |cell: &vt100::Cell| if cell.is_wide() { 2 } else { 1 };
+        // Where the drawable width of cells from `col` up to `end` starts, and how wide it is
+        let width = |end: u16| l.x(end) - x - letter_spacing;
+        let contents = cell.contents();
+        let Some(ch) = contents.chars().next() else {
             run.flush(glyphs, baseline);
             continue;
         };
@@ -718,7 +722,7 @@ fn draw_row(glyphs: &mut Glyphs, l: &Layout, row: u16, cells: &[Option<vt100::Ce
         // Wide characters and ones from fallback fonts (icons...) are drawn on their own
         if cell.is_wide() || glyphs.needs_fallback(ch) {
             run.flush(glyphs, baseline);
-            glyphs.draw(ch, cell.bold(), cell.italic(), text_x, baseline, fg);
+            glyphs.draw(ch, cell.bold(), cell.italic(), text_x, width(col + span(cell)), baseline, fg);
             continue;
         }
         if !run.chars.is_empty() && run.style != (cell.bold(), cell.italic()) {
@@ -1120,7 +1124,7 @@ async fn run(only_mesa: bool, mut cfg: Config, fonts: config::Fonts, errors: Vec
             draw_rectangle(0.0, y, screen_width(), line_height, cfg.palette[1]);
             for (i, ch) in text.chars().enumerate() {
                 let x = (i as f32 * cell_width).round() + (m.letter_spacing / 2.0).floor();
-                glyphs.draw(ch, true, false, x, y + text_offset + m.ascent, cfg.background);
+                glyphs.draw(ch, true, false, x, cell_width, y + text_offset + m.ascent, cfg.background);
             }
         }
 
