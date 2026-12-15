@@ -3,8 +3,8 @@
 //! Programs only ever send the final screen, so the motion is worked out by comparing
 //! each new screen with the previous one.
 
-use macroquad::prelude::get_time;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
 
 type Cells = Vec<Option<vt100::Cell>>;
 
@@ -15,7 +15,7 @@ pub struct Animation {
     pub top: u16,    // first row of the region that scrolled
     pub bottom: u16, // last row (inclusive)
     lines: f32,      // how far (in rows) the content started from where it is now
-    start: f64,
+    start: Instant,
     /// Rows that scrolled out of the region, so they can slide out instead of vanishing:
     /// (virtual row, which may be outside top..=bottom, and its cells)
     pub leaving: Vec<(i32, Cells)>,
@@ -27,15 +27,23 @@ pub struct SmoothScroll {
     pub duration: f32,
     prev_hashes: Vec<u64>,
     prev_cells: Cells,
+    prev_size: (u16, u16),
     anim: Option<Animation>,
 }
 
 impl SmoothScroll {
     /// Feed every new screen (cells row by row).
     pub fn update(&mut self, cells: &[Option<vt100::Cell>], rows: u16, cols: u16) {
+        // The grid changed size: a running slide is for rows that may not exist anymore,
+        // and the new screen can't be compared with the old one
+        if (rows, cols) != self.prev_size {
+            self.anim = None;
+        }
+        let same_size = (rows, cols) == self.prev_size;
+        self.prev_size = (rows, cols);
         let cols = cols as usize;
         let hashes: Vec<u64> = cells.chunks(cols).map(row_hash).collect();
-        if self.duration > 0.0 && hashes.len() == self.prev_hashes.len() && hashes != self.prev_hashes {
+        if self.duration > 0.0 && same_size && hashes != self.prev_hashes {
             if let Some((k, a, b)) = detect(&self.prev_hashes, &hashes) {
                 self.start(k, a, b, rows, cols);
             }
@@ -46,7 +54,7 @@ impl SmoothScroll {
 
     /// The running animation and how far (in rows) to shift its region right now.
     pub fn current(&mut self) -> Option<(&Animation, f32)> {
-        let t = (get_time() - self.anim.as_ref()?.start) as f32 / self.duration;
+        let t = self.anim.as_ref()?.start.elapsed().as_secs_f32() / self.duration;
         if !(t < 1.0) {
             self.anim = None;
             return None;
@@ -89,7 +97,7 @@ impl SmoothScroll {
             self.anim = None;
             return;
         }
-        self.anim = Some(Animation { top: top as u16, bottom: bottom as u16, lines, start: get_time(), leaving });
+        self.anim = Some(Animation { top: top as u16, bottom: bottom as u16, lines, start: Instant::now(), leaving });
     }
 }
 
@@ -169,6 +177,25 @@ mod tests {
         let old: Vec<u64> = (1..=40).collect();
         let new: Vec<u64> = (21..=60).collect();
         assert_eq!(detect(&old, &new), Some((20, 0, 19)));
+    }
+
+    #[test]
+    fn resizing_stops_the_slide() {
+        // A scroll starts a slide; then the grid shrinks (zooming in) before it ends
+        let screen = |rows: std::ops::Range<u16>, cols: u16| -> Vec<Option<vt100::Cell>> {
+            let mut parser = vt100::Parser::new((rows.len() as u16).try_into().unwrap(), cols.try_into().unwrap(), 0);
+            let text: Vec<String> = rows.map(|n| format!("line {n}")).collect();
+            parser.process(text.join("\r\n").as_bytes());
+            let p = parser.screen();
+            let (r, c) = (p.size().0.get(), p.size().1.get());
+            (0..r).flat_map(|r| (0..c).map(move |c| (r, c))).map(|(r, c)| p.cell(r, c).cloned()).collect()
+        };
+        let mut s = super::SmoothScroll { duration: 10.0, ..Default::default() };
+        s.update(&screen(0..20, 30), 20, 30);
+        s.update(&screen(3..23, 30), 20, 30);
+        assert!(s.current().is_some(), "a 3 row scroll should slide");
+        s.update(&screen(0..10, 40), 10, 40);
+        assert!(s.current().is_none());
     }
 
     #[test]

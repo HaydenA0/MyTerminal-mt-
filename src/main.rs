@@ -1044,7 +1044,10 @@ async fn run(only_mesa: bool, mut cfg: Config, fonts: config::Fonts, errors: Vec
         use vt100::CursorStyle as Style;
         let block_cursor = matches!(cursor_style, Style::Default | Style::BlinkBlock | Style::SteadyBlock);
         // Smooth scrolling: the region that just scrolled is drawn shifted, easing into place
-        let scrolling = smooth.current().map(|(anim, lines)| (anim, (lines * line_height).round()));
+        let scrolling = smooth
+            .current()
+            .filter(|(anim, _)| anim.bottom < rows) // made for a bigger grid (just resized)
+            .map(|(anim, lines)| (anim, (lines * line_height).round()));
         let shift_of = |row: u16| match &scrolling {
             Some((anim, shift)) if (anim.top..=anim.bottom).contains(&row) => *shift,
             _ => 0.0,
