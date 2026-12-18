@@ -1,1 +1,4 @@
 /target
+# rust-analyzer builds vendored crates on their own
+/vendor/*/target
+/vendor/*/Cargo.lock

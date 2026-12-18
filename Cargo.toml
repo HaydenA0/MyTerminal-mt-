@@ -12,6 +12,12 @@ portable-pty = "0.9.0"
 rustybuzz = "0.20.1"
 vt100 = "0.18.1"
 
+# macroquad 0.4.16 with one change: its built-in UI (unused here) no longer copies
+# its empty selection to the clipboard every frame Ctrl+C or Ctrl+X is held, which
+# overwrote whatever the shell or nvim had just copied. See vendor/macroquad/src/ui.rs.
+[patch.crates-io]
+macroquad = { path = "vendor/macroquad" }
+
 # Optimize even in `cargo run` (debug) builds, terminals do a lot of per-frame work
 [profile.dev]
 opt-level = 1
